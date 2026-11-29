@@ -19,8 +19,10 @@ import subprocess
 import sys
 import sysconfig
 from distutils.command.build_ext import build_ext as _du_build_ext
+from distutils.errors import DistutilsFileError
 from distutils.file_util import copy_file, move_file
 from pathlib import Path
+from shutil import copy2, copytree, ignore_patterns
 
 from sysconfig import get_config_vars
 
@@ -30,6 +32,7 @@ from packaging.version import Version
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.command.install_lib import install_lib
+from setuptools.command.sdist import sdist
 from setuptools.extension import Library
 
 try:
@@ -74,6 +77,12 @@ if sys.platform == "darwin":
 
 repo_root = os.path.dirname(os.path.abspath(__file__))
 os.chdir(repo_root)
+
+# A source distribution includes the native project beside setup.py. In a
+# repository checkout the native project is one directory above it.
+source_root = Path(repo_root)
+if not (source_root / "CMakeLists.txt").is_file():
+    source_root = source_root.parent
 
 
 cythonize_kw = dict(language_level=sys.version_info[0])
@@ -134,10 +143,32 @@ versioneer = __import__("versioneer")
 
 # build long description
 def build_long_description():
-    readme_path = os.path.join(os.path.dirname(os.path.abspath(repo_root)), "README.md")
+    return (source_root / "README.md").read_text(encoding="utf-8")
 
-    with open(readme_path, encoding="utf-8") as f:
-        return f.read()
+
+class XoscarSdist(sdist):
+    def make_release_tree(self, base_dir, files):
+        for dependency in ("fmt", "gloo", "libuv", "pybind11"):
+            cmake_file = source_root / "third_party" / dependency / "CMakeLists.txt"
+            if not cmake_file.is_file():
+                raise DistutilsFileError(
+                    f"Missing native sources for {dependency}; "
+                    "run git submodule update --init --recursive before building the sdist"
+                )
+        super().make_release_tree(base_dir, files)
+        destination = Path(base_dir)
+        for name in ("README.md", "LICENSE", "CMakeLists.txt"):
+            source = source_root / name
+            target = destination / name
+            if not target.exists() or not target.samefile(source):
+                copy2(source, target)
+        for name in ("cpp", "third_party"):
+            copytree(
+                source_root / name,
+                destination / name,
+                dirs_exist_ok=True,
+                ignore=ignore_patterns(".git", "build", "CMakeFiles", "CMakeCache.txt"),
+            )
 
 
 # Convert distutils Windows platform specifiers to CMake -A arguments
@@ -271,7 +302,6 @@ class CMakeBuild(build_ext):
         # Must be in this form due to bug in .resolve() only fixed in Python 3.10+
         ext_fullpath = Path.cwd() / self.get_ext_fullpath(ext.name)
         extdir = ext_fullpath.parent.resolve()
-        source_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         build_temp = Path(self.build_temp) / ext.name
         if not build_temp.exists():
             build_temp.mkdir(parents=True)
@@ -290,7 +320,8 @@ class CMakeBuild(build_ext):
         # EXAMPLE_VERSION_INFO shows you how to pass a value into the C++ code
         # from Python.
         cmake_args = [
-            f"-DBUILD_TMP_DIR={build_temp}",
+            f"-DBUILD_TMP_DIR={build_temp.resolve().as_posix()}",
+            f"-DXOSCAR_PYTHON_SOURCE_DIR={Path(repo_root).as_posix()}",
             f"-DPYTHON_PATH={sys.executable}",
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={(Path(self.build_lib).resolve() / 'xoscar' / 'collective').as_posix()}",
             f"-DCMAKE_BUILD_TYPE={cfg}",  # not used on MSVC, but no harm
@@ -360,7 +391,7 @@ class CMakeBuild(build_ext):
 
 
         subprocess.run(
-            ["cmake", source_dir, *cmake_args], cwd=build_temp, check=True
+            ["cmake", str(source_root), *cmake_args], cwd=build_temp, check=True
         )
         subprocess.run(
             ["cmake", "--build", ".", *build_args], cwd=build_temp, check=True
@@ -389,7 +420,7 @@ class CMakeBuild(build_ext):
 setup_options = dict(
     version=versioneer.get_version(),
     ext_modules=extensions + [XoscarCmakeExtension("xoscar_pygloo")],
-    cmdclass={"build_ext": CMakeBuild},
+    cmdclass={"build_ext": CMakeBuild, "sdist": XoscarSdist},
     long_description=build_long_description(),
     long_description_content_type="text/markdown",
 )
