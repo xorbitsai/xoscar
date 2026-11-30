@@ -94,8 +94,9 @@ staged transfer whose children already switched owners, or reclaims an
 incomplete transfer if the source has exited.
 
 Handoff supports native subprocess pools on POSIX and Windows. Both mains must
-use the same Python major/minor and compatible Xoscar serialization and actor
-interfaces, with matching transport and proxy settings.
+use the same Python major/minor and Xoscar handoff protocol, compatible Xoscar
+serialization and actor interfaces, and matching transport and proxy settings.
+Upgrading across handoff protocol versions requires restarting the sub pools.
 After a handoff, children watch their new main in userspace rather than relying
 on Linux's binding to their original OS parent. On Windows each sub pool uses
 its own Job Object. The replacement duplicates its handles before children

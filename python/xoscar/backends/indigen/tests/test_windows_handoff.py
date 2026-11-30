@@ -17,7 +17,6 @@ import os
 import subprocess
 import sys
 
-import psutil
 import pytest
 
 import xoscar as xo
@@ -183,10 +182,7 @@ class ProcessActor(CounterActor):
         self.child = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(600)"]
         )
-        return {
-            "pid": self.child.pid,
-            "create_time": psutil.Process(self.child.pid).create_time(),
-        }
+        return handoff._process_identity(self.child.pid)
 
 
 async def test_new_main_crash_also_cleans_actor_descendants(tmp_path):

@@ -50,6 +50,7 @@ from .handoff import (
     ParentWatcher,
     SubPoolHandoffMixin,
     SubPoolProcess,
+    _process,
     pool_lifecycle,
 )
 
@@ -481,22 +482,20 @@ class MainActorPool(MainPoolHandoffMixin, MainActorPoolBase):
 
         # Additional cleanup using psutil to ensure process tree is terminated
         try:
-            p = psutil.Process(process.pid)
-            if (
-                isinstance(process, SubPoolProcess)
-                and p.create_time() != process.identity["create_time"]
-            ):
-                return
-            if p.is_running():
-                # Kill the entire process tree
-                for child in p.children(recursive=True):
-                    try:
-                        child.kill()
-                    except psutil.NoSuchProcess:
-                        pass
-                p.kill()
-                p.wait(timeout=2.0)
-        except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+            if isinstance(process, SubPoolProcess):
+                p = _process(process.identity)
+            else:
+                p = psutil.Process(process.pid)
+                if not p.is_running():
+                    return
+            for child in p.children(recursive=True):
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            p.kill()
+            p.wait(timeout=2.0)
+        except (ProcessLookupError, psutil.NoSuchProcess, psutil.TimeoutExpired):
             # Process already dead or couldn't be killed
             pass
 

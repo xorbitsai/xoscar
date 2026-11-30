@@ -42,14 +42,37 @@ from ..message import (
 from ..router import Router
 
 logger = logging.getLogger(__name__)
-_PROTOCOL = 1
+_PROTOCOL = 2
+
+
+def _linux_process_stat(pid: int) -> tuple[int, bytes]:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stat_file:
+            # comm can contain whitespace and parentheses. Fields after it
+            # start with state (3); starttime (22) is in ticks since boot.
+            fields = stat_file.read().rsplit(b")", 1)[1].split()
+    except FileNotFoundError:
+        raise ProcessLookupError(f"Actor pool process {pid} has exited") from None
+    return int(fields[19]), fields[0]
+
+
+def _process_identity(pid: int) -> dict:
+    if sys.platform == "linux":
+        start_time, _ = _linux_process_stat(pid)
+    else:
+        start_time = psutil.Process(pid).create_time()
+    return {"pid": pid, "start_time": start_time}
 
 
 def _identity() -> dict:
+    if sys.platform == "linux":
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as boot_id_file:
+            boot = boot_id_file.read().strip()
+    else:
+        boot = psutil.boot_time()
     return {
-        "pid": os.getpid(),
-        "create_time": psutil.Process().create_time(),
-        "machine": (socket.gethostname(), psutil.boot_time()),
+        **_process_identity(os.getpid()),
+        "machine": (socket.gethostname(), boot),
         "python": sys.version_info[:2],
         "protocol": _PROTOCOL,
     }
@@ -57,16 +80,27 @@ def _identity() -> dict:
 
 def _process(identity: dict) -> psutil.Process:
     process = psutil.Process(identity["pid"])
-    if process.create_time() != identity["create_time"]:
+    if sys.platform == "linux":
+        start_time, state = _linux_process_stat(process.pid)
+        alive = state not in (b"Z", b"X")
+    else:
+        start_time = process.create_time()
+        alive = process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    if start_time != identity["start_time"]:
         raise ProcessLookupError("Actor pool process identity changed")
-    if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
+    if not alive:
         raise ProcessLookupError("Actor pool process has exited")
     return process
 
 
 def _check_identity(identity: dict):
+    protocol = identity.get("protocol")
+    if protocol != _PROTOCOL:
+        raise ValueError(
+            f"Actor pool handoff requires matching protocol: {protocol!r} != {_PROTOCOL}"
+        )
     local = _identity()
-    for field in ("machine", "python", "protocol"):
+    for field in ("machine", "python"):
         same = identity[field] == local[field]
         if field == "machine" and sys.platform == "win32":
             # Windows boot-time estimates can differ by a second across
@@ -102,11 +136,7 @@ class SubPoolProcess:
 
     @classmethod
     def spawned(cls, popen: subprocess.Popen, job=None):
-        return cls(
-            {"pid": popen.pid, "create_time": psutil.Process(popen.pid).create_time()},
-            popen,
-            job,
-        )
+        return cls(_process_identity(popen.pid), popen, job)
 
     @classmethod
     def adopted(cls, identity: dict, owner: dict):
@@ -179,8 +209,7 @@ class ParentWatcher:
     """The event-loop watcher and blocking-code watchdog share one owner."""
 
     def __init__(self, pid: int):
-        process = psutil.Process(pid)
-        self.identity = {"pid": pid, "create_time": process.create_time()}
+        self.identity = _process_identity(pid)
         self._lock = threading.Lock()
         self._stopped = threading.Event()
         threading.Thread(target=self._watch, daemon=True).start()
@@ -327,14 +356,14 @@ class SubPoolHandoffMixin:
                         raise RuntimeError("Sub pool already has a pending handoff")
                 else:
                     source = content["source"]
+                    _check_identity(source)
                     if (
                         self._main_address != source["address"]
                         or self._parent_watcher.identity["pid"] != source["pid"]
-                        or self._parent_watcher.identity["create_time"]
-                        != source["create_time"]
+                        or self._parent_watcher.identity["start_time"]
+                        != source["start_time"]
                     ):
                         raise RuntimeError("Sub pool owner changed")
-                    _check_identity(source)
                     _check_identity(content["target"])
                     self._handoff = {
                         **content,
