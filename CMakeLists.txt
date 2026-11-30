@@ -31,14 +31,21 @@ endif()
 include_directories(${CMAKE_SOURCE_DIR})
 # Set include directories
 include_directories(${Python_INCLUDE_DIRS})
+if(NOT DEFINED XOSCAR_PYTHON_SOURCE_DIR)
+  set(XOSCAR_PYTHON_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/python")
+endif()
 if(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
   set(libuv_dir ${CMAKE_SOURCE_DIR}/third_party/libuv/build/uvlib)
   if(NOT EXISTS ${libuv_dir})
+    set(libuv_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv")
+    set(libuv_binary "${libuv_source}/build")
     execute_process(
       COMMAND
-        cmd /c
-        "echo %cd% && cd ..\\..\\..\\..\\..\\third_party\\libuv && mkdir build && cd build && mkdir uvlib && cmake .. -DCMAKE_INSTALL_PREFIX=uvlib -DCMAKE_POLICY_VERSION_MINIMUM=3.10 && msbuild.exe INSTALL.vcxproj"
-    )
+        "${CMAKE_COMMAND}" -S "${libuv_source}" -B "${libuv_binary}"
+        "-DCMAKE_INSTALL_PREFIX=${libuv_dir}" -DCMAKE_POLICY_VERSION_MINIMUM=3.10
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${libuv_binary}" --target INSTALL
+                            COMMAND_ERROR_IS_FATAL ANY)
     message(STATUS "Done creating libuv_dir = ${libuv_dir}")
   endif()
   set(libuv_ROOT ${CMAKE_SOURCE_DIR}/third_party/libuv/build/uvlib)
@@ -46,7 +53,7 @@ if(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
   include_directories(${uv_HEADER_PATH})
   #copy uv.dll to /python/xoscar/collective
   file(COPY ${CMAKE_SOURCE_DIR}/third_party/libuv/build/uvlib/bin/uv.dll
-       DESTINATION ${CMAKE_SOURCE_DIR}/python/xoscar/collective)
+       DESTINATION "${XOSCAR_PYTHON_SOURCE_DIR}/xoscar/collective")
   add_definitions(-DNOMINMAX)
 endif()
 
@@ -55,12 +62,12 @@ add_subdirectory(third_party/pybind11)
 add_subdirectory(third_party/gloo)
 
 if(NOT DEFINED BUILD_TMP_DIR)
-  file(GLOB TMP_DIRS "python/build/temp*")
+  file(GLOB TMP_DIRS "${XOSCAR_PYTHON_SOURCE_DIR}/build/temp*")
   foreach(TMP_DIR ${TMP_DIRS})
     set(BUILD_TMP_DIR ${TMP_DIR}/xoscar_pygloo)
   endforeach()
-else()
-  set(BUILD_TMP_DIR python/${BUILD_TMP_DIR})
+elseif(NOT IS_ABSOLUTE "${BUILD_TMP_DIR}")
+  set(BUILD_TMP_DIR "${XOSCAR_PYTHON_SOURCE_DIR}/${BUILD_TMP_DIR}")
 endif()
 # copy config.h to cpp/gloo/include
 file(COPY ${BUILD_TMP_DIR}/third_party/gloo/gloo/config.h
