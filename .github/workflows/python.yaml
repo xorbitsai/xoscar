@@ -15,6 +15,7 @@ jobs:
   free_threaded:
     name: Free-threaded Python 3.14 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    needs: lint
     strategy:
       fail-fast: false
       matrix:
