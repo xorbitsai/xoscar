@@ -16,6 +16,8 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +38,15 @@ from ..pool import MainActorPool
 pytestmark = pytest.mark.asyncio
 
 
+def shift_psutil_wall_clock(monkeypatch, seconds):
+    create_time = psutil.Process.create_time
+    boot_time = psutil.boot_time
+    monkeypatch.setattr(
+        psutil.Process, "create_time", lambda process: create_time(process) + seconds
+    )
+    monkeypatch.setattr(psutil, "boot_time", lambda: boot_time() + seconds)
+
+
 class CounterActor(xo.StatelessActor):
     def __init__(self, delay=0):
         super().__init__()
@@ -48,6 +59,13 @@ class CounterActor(xo.StatelessActor):
     def add(self, value):
         self.value += value
         return self.value, os.getpid()
+
+    async def check_after_clock_shift(self, seconds):
+        with pytest.MonkeyPatch.context() as clock:
+            shift_psutil_wall_clock(clock, seconds)
+            # Leave time for more than one parent watcher poll.
+            await asyncio.sleep(0.3)
+            return os.getpid()
 
     @xo.generator
     async def stream(self):
@@ -424,10 +442,89 @@ async def test_validate_target_and_process_identity():
             await old.handoff_to("127.0.0.1:1")
     identity = handoff._identity()
     with pytest.raises(ProcessLookupError, match="identity"):
-        handoff._process({**identity, "create_time": identity["create_time"] - 1})
+        handoff._process({**identity, "start_time": identity["start_time"] - 1})
     for field in ("machine", "python", "protocol"):
         with pytest.raises(ValueError, match=field):
             handoff._check_identity({**identity, field: None})
+
+
+async def test_handoff_rejects_legacy_identity_before_switching_children():
+    async with await create_pool(1) as old, await create_pool() as new:
+        ref = await actor(old)
+        _, pid = await ref.add(1)
+        legacy_source = {
+            "address": old.external_address,
+            "pid": os.getpid(),
+            "create_time": psutil.Process().create_time(),
+            "machine": (handoff._identity()["machine"][0], psutil.boot_time()),
+            "python": sys.version_info[:2],
+            "protocol": 1,
+        }
+        for address, operation in (
+            (new.external_address, "reserve_main"),
+            (ref.address, "prepare_child"),
+        ):
+            with pytest.raises(ValueError, match="matching protocol"):
+                await handoff._rpc(
+                    old, address, operation, ticket="legacy", source=legacy_source
+                )
+        assert new._handoff is None
+        assert await ref.add(1) == (2, pid)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs identity")
+async def test_linux_handoff_survives_wall_clock_change(monkeypatch):
+    async with await create_pool(1) as old, await create_pool() as new:
+        ref = await actor(old)
+        _, pid = await ref.add(1)
+        assert await ref.check_after_clock_shift(-1) == pid
+
+        with monkeypatch.context() as clock:
+            shift_psutil_wall_clock(clock, 1)
+            assert await old.handoff_to(new.external_address) == [ref.address]
+            assert new.sub_processes[ref.address].returncode is None
+            assert await ref.check_after_clock_shift(1) == pid
+            assert await ref.add(1) == (2, pid)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs identity")
+async def test_linux_process_identity_rejects_different_boot_and_zombie():
+    identity = handoff._identity()
+    with pytest.raises(ValueError, match="matching machine"):
+        handoff._check_identity(
+            {**identity, "machine": (identity["machine"][0], "different-boot")}
+        )
+
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+        process = SubPoolProcess(handoff._process_identity(child.pid))
+        await asyncio.to_thread(os.waitid, os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        assert process.returncode == 0
+        with pytest.raises(ProcessLookupError, match="has exited"):
+            handoff._process(process.identity)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs identity")
+async def test_linux_pool_cleanup_uses_process_identity(monkeypatch):
+    async with await create_pool() as pool:
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)"
+        )
+        try:
+            identity = handoff._process_identity(child.pid)
+            reused_pid = SubPoolProcess(
+                {**identity, "start_time": identity["start_time"] + 1}
+            )
+            with monkeypatch.context() as clock:
+                shift_psutil_wall_clock(clock, -1)
+                await pool.kill_sub_pool(reused_pid, force=True)
+                handoff._process(identity)
+                await pool.kill_sub_pool(SubPoolProcess(identity), force=True)
+            assert await asyncio.wait_for(child.wait(), 5) == -signal.SIGKILL
+        finally:
+            if child.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    child.kill()
+                await child.wait()
 
 
 _SOURCE = """
@@ -560,12 +657,7 @@ async def test_normal_main_crash_still_cleans_children(tmp_path):
     )
     try:
         ready = await read_json(tmp_path / "ready")
-        child = SubPoolProcess(
-            {
-                "pid": ready["pid"],
-                "create_time": psutil.Process(ready["pid"]).create_time(),
-            }
-        )
+        child = SubPoolProcess(handoff._process_identity(ready["pid"]))
         proc.kill()
         await proc.wait()
         await wait_until(lambda: child.returncode is not None, timeout=5)
@@ -765,11 +857,13 @@ async def test_failed_adoption_releases_prepared_handles(monkeypatch):
         ("win32", 0.001, True),
         ("win32", 1, True),
         ("win32", 2, False),
-        ("linux", 0.001, False),
+        ("darwin", 0.001, False),
     ],
 )
 async def test_machine_identity_clock_precision(monkeypatch, platform, offset, allowed):
     local = handoff._identity()
+    local["start_time"] = psutil.Process().create_time()
+    local["machine"] = (local["machine"][0], psutil.boot_time())
     monkeypatch.setattr(handoff, "_identity", lambda: local)
     monkeypatch.setattr(handoff, "sys", SimpleNamespace(platform=platform))
     remote = {**local, "machine": (local["machine"][0], local["machine"][1] + offset)}
@@ -786,4 +880,4 @@ async def test_machine_identity_clock_precision(monkeypatch, platform, offset, a
             {**remote, "machine": ("different-host", remote["machine"][1])}
         )
     with pytest.raises(ProcessLookupError, match="identity changed"):
-        handoff._check_identity({**remote, "create_time": remote["create_time"] + 1})
+        handoff._check_identity({**remote, "start_time": remote["start_time"] + 1})
