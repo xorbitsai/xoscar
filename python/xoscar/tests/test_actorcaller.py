@@ -20,6 +20,7 @@ import pytest
 
 from ..backends.communication import ChannelType
 from ..backends.core import ActorCaller
+from ..backends.message import DeserializeMessageFailed, ResultMessage, new_message_id
 from ..backends.router import Router
 from ..errors import ServerClosed
 
@@ -85,3 +86,61 @@ async def test_send_when_close(fake_get_client):
 
     with pytest.raises(ServerClosed):
         await futures[1]
+
+
+@pytest.mark.asyncio
+@mock.patch.object(Router, "get_client")
+async def test_cancelled_call_does_not_affect_others(fake_get_client):
+    class FakeClient:
+        dest_address = "test"
+        channel_type = ChannelType.local
+
+        def __init__(self):
+            self.closed = False
+            self.replies = asyncio.Queue()
+
+        async def send(self, message):
+            pass
+
+        async def recv(self):
+            reply = await self.replies.get()
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        async def close(self):
+            self.closed = True
+
+    client = fake_get_client.return_value = FakeClient()
+    caller = ActorCaller()
+    router = Router(external_addresses=["test1"], local_address="test2")
+
+    async def call():
+        # the content of the request does not matter here
+        request = ResultMessage(new_message_id(), None)
+        task = asyncio.create_task(caller.call(router, "test1", request))
+        await asyncio.sleep(0.1)
+        return request.message_id, task
+
+    cancelled_id, cancelled = await call()
+    other_id, other = await call()
+    _, pending = await call()
+    cancelled.cancel()
+    await asyncio.wait([cancelled])
+
+    # fail to deserialize the reply of the cancelled call
+    error = DeserializeMessageFailed(cancelled_id)
+    error.__cause__ = ValueError()
+    client.replies.put_nowait(error)
+    client.replies.put_nowait(ResultMessage(other_id, "result"))
+    assert (await asyncio.wait_for(other, 5)).result == "result"
+
+    # the server is closed before it replied to another cancelled call
+    _, cancelled = await call()
+    _, last = await call()
+    cancelled.cancel()
+    await asyncio.wait([cancelled])
+    client.replies.put_nowait(EOFError())
+    for task in (pending, last):
+        with pytest.raises(ServerClosed):
+            await asyncio.wait_for(task, 5)
