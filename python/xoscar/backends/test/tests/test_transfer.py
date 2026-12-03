@@ -199,6 +199,40 @@ async def tests_gpu_copy(scheme):
         await _copy_test("ucx", None, False)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_size", [None, 4])
+async def test_copy_to_remote_error(block_size, tmp_path):
+    path = tmp_path / "data"
+    path.write_bytes(b"x" * 16)
+
+    pool = await create_actor_pool("127.0.0.1", pool_cls=MainActorPool, n_process=1)
+    async with pool:
+        actor = await get_context().create_actor(
+            BufferTransferActor,
+            address=pool.external_address,
+            allocate_strategy=ProcessIndex(1),
+        )
+
+        # the remote buffer is too small for the data
+        buf_refs = await actor.create_buffers([8])
+        with pytest.raises(ValueError):
+            await copy_to([np.ones(16, dtype="u1").data], buf_refs, block_size)
+
+        # the remote object has been released
+        with pytest.raises(KeyError):
+            await copy_to(
+                [np.ones(16, dtype="u1").data],
+                [BufferRef(actor.address, b"released")],
+                block_size,
+            )
+        with open(path, "rb") as f, pytest.raises(KeyError):
+            await copy_to(
+                [AioFileObject(f)],
+                [FileObjectRef(actor.address, b"released")],
+                block_size,
+            )
+
+
 class FileobjTransferActor(Actor):
     def __init__(self):
         self._fileobjs = []
