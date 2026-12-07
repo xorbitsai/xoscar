@@ -113,12 +113,15 @@ class ActorCallerThreadLocal:
                 except DeserializeMessageFailed as e:
                     message_id = e.message_id
                     future = self._client_to_message_futures[client].pop(message_id)
-                    future.set_exception(e.__cause__)  # type: ignore
+                    if not future.done():
+                        future.set_exception(e.__cause__)  # type: ignore
                 except Exception as e:  # noqa: E722  # pylint: disable=bare-except
                     message_futures = self._client_to_message_futures[client]
                     self._client_to_message_futures[client] = dict()
                     for future in message_futures.values():
-                        future.set_exception(copy.copy(e))
+                        # the caller may have been cancelled
+                        if not future.done():
+                            future.set_exception(copy.copy(e))
                 finally:
                     # message may have Ray ObjectRef, delete it early in case next loop doesn't run
                     # as soon as expected.
@@ -131,12 +134,6 @@ class ActorCallerThreadLocal:
                     except NameError:
                         pass
                     await asyncio.sleep(0)
-
-            message_futures = self._client_to_message_futures[client]
-            self._client_to_message_futures[client] = dict()
-            error = ServerClosed(f"Remote server {client.dest_address} closed")
-            for future in message_futures.values():
-                future.set_exception(copy.copy(error))
         finally:
             self._clients.pop(client, None)
             message_futures = self._client_to_message_futures.pop(client, {})

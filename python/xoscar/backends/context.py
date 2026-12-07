@@ -405,11 +405,12 @@ class IndigenActorContext(BaseActorContext):
             )
         elif isinstance(client, UCXClient):
             message = [(buf.address, buf.uid) for buf in remote_buffer_refs]
-            await self._call_send_buffers(
+            result = await self._call_send_buffers(
                 client,
                 local_buffers,
                 self._gen_switch_to_copy_to_control_message(message),
             )
+            self._process_result_message(result)  # type: ignore
         else:
             # ``local_buffers`` will be divided into buffers of the specified block size for transmission.
             # Smaller buffers will be accumulated and sent together,
@@ -430,9 +431,10 @@ class IndigenActorContext(BaseActorContext):
                     one_block_data.append(
                         (r_buf.address, r_buf.uid, last_start, remain, l_buf[:remain])
                     )
-                    await self._call_with_client(
+                    result = await self._call_with_client(
                         client, self._gen_copy_to_buffers_message(one_block_data)
                     )
+                    self._process_result_message(result)  # type: ignore
                     one_block_data = []
                     current_buf_size = 0
                     last_start += remain
@@ -445,9 +447,10 @@ class IndigenActorContext(BaseActorContext):
                     current_buf_size = len(l_buf)
 
             if one_block_data:
-                await self._call_with_client(
+                result = await self._call_with_client(
                     client, self._gen_copy_to_buffers_message(one_block_data)
                 )
+                self._process_result_message(result)  # type: ignore
 
     async def copy_to_fileobjs(
         self,
@@ -470,7 +473,8 @@ class IndigenActorContext(BaseActorContext):
                     current_file_size += len(file_data)
                     if current_file_size >= block_size:
                         message = self._gen_copy_to_fileobjs_message(one_block_data)
-                        await self._call_with_client(client, message)
+                        result = await self._call_with_client(client, message)
+                        self._process_result_message(result)  # type: ignore
                         one_block_data.clear()
                         current_file_size = 0
                 else:
@@ -478,5 +482,6 @@ class IndigenActorContext(BaseActorContext):
 
         if current_file_size > 0:
             message = self._gen_copy_to_fileobjs_message(one_block_data)
-            await self._call_with_client(client, message)
+            result = await self._call_with_client(client, message)
+            self._process_result_message(result)  # type: ignore
             one_block_data.clear()
