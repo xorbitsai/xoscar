@@ -21,6 +21,7 @@ from ...core import BufferRef
 from ..context import (
     DEFAULT_TRANSFER_BLOCK_SIZE,
     IndigenActorContext,
+    _has_duplicate_destinations,
     _iter_transfer_blocks,
     _resolve_transfer_timeout,
 )
@@ -177,6 +178,72 @@ async def test_handle_copy_to_buffers_message_reports_type_mismatch():
     )
     with pytest.raises(TypeError, match="cannot write"):
         await AbstractActorPool.handle_copy_to_buffers_message(None, message)
+
+
+def test_iter_transfer_blocks_bytes_budget_for_multi_byte_items():
+    ref = _FakeRef("addr", b"uid")
+    block_size = 4 * MB
+    rows = block_size // 8 + 1000  # (rows, 2) float32 -> 8 bytes per row
+    arr = np.zeros((rows, 2), dtype=np.float32)
+    blocks = _collect([arr], [ref], block_size)
+    assert len(blocks) >= 2
+    covered = 0
+    for one_block in blocks:
+        block_bytes = sum(
+            chunk.nbytes
+            for _, _, _, _, chunk in one_block
+            if isinstance(chunk, np.ndarray)
+        )
+        # each block must stay within the byte budget (one unit of slack is
+        # allowed for a unit larger than the remaining budget)
+        assert block_bytes <= block_size + 8
+        for _, _, offset, length, chunk in one_block:
+            assert chunk.shape[0] == length
+            assert offset == covered
+            covered += length
+    assert covered == rows
+
+
+def test_has_duplicate_destinations():
+    ref_a = _FakeRef("addr", b"a")
+    ref_b = _FakeRef("addr", b"b")
+    assert not _has_duplicate_destinations([ref_a, ref_b])
+    assert _has_duplicate_destinations([ref_a, ref_b, ref_a])
+
+
+async def test_overlapping_destinations_disable_window(monkeypatch):
+    ctx = IndigenActorContext()
+    captured = {}
+
+    async def fake_get_client(self, address):
+        return object()
+
+    async def fake_run_transfer(self, send, items, window, deadline, timeout):
+        captured["window"] = window
+
+    monkeypatch.setattr(IndigenActorContext, "_get_client", fake_get_client)
+    monkeypatch.setattr(IndigenActorContext, "_run_transfer", fake_run_transfer)
+    ref = _FakeRef("addr", b"uid")
+    buf = np.zeros(4, dtype=np.uint8)
+    await ctx.copy_to_buffers([buf, buf], [ref, ref], block_size=4)
+    assert captured["window"] == 1
+
+
+async def test_copy_to_fileobjs_deadline_after_eof(monkeypatch):
+    ctx = IndigenActorContext()
+
+    async def fake_get_client(self, address):
+        return object()
+
+    class _SlowEofFile:
+        async def read(self, size):
+            await asyncio.sleep(0.05)
+            return b""
+
+    monkeypatch.setattr(IndigenActorContext, "_get_client", fake_get_client)
+    ref = _FakeRef("addr", b"uid")
+    with pytest.raises(asyncio.TimeoutError):
+        await ctx.copy_to_fileobjs([_SlowEofFile()], [ref], timeout=0.01)
 
 
 async def test_run_transfer_bounded_concurrency():

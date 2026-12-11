@@ -125,6 +125,41 @@ def _warn_no_deadline(channel: str) -> None:
         )
 
 
+def _buffer_itemsize(l_buf) -> int:
+    """Return the byte size of one ``len()`` unit of ``l_buf`` (1 if unknown).
+
+    ``copy_to`` slices/serializes buffers in ``len()`` units (e.g. rows for a
+    numpy array), while the transfer window is configured in bytes. Knowing the
+    per-unit byte size is required to keep the in-flight byte budget honest.
+    """
+    try:
+        nbytes = memoryview(l_buf).nbytes
+    except TypeError:
+        return 1
+    size = len(l_buf)
+    if size <= 0 or nbytes <= 0:
+        return 1
+    return max(1, nbytes // size)
+
+
+def _has_duplicate_destinations(remote_buffer_refs) -> bool:
+    """Whether two local buffers target the same remote buffer.
+
+    Blocks are written at the local offset, so two entries pointing at the
+    same remote ``(address, uid)`` can overlap (both start at offset 0). For
+    those transfers the blocks must be written in issue order to keep the
+    historical "last write wins" behavior, which is why the caller disables
+    the transfer window in that case.
+    """
+    seen = set()
+    for ref in remote_buffer_refs:
+        key = (ref.address, ref.uid)
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
 def _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size):
     """Yield blocks of ``(addr, uid, offset, length, data)`` tuples.
 
@@ -132,25 +167,38 @@ def _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size):
     ``l_buf = l_buf[remain:]`` for every block, which copies the whole
     remaining payload each time and is therefore O(n^2) for non-view buffers
     such as ``bytes`` or ``bytearray``.
+
+    ``block_size`` is a byte budget: the number of ``len()`` units per block
+    is derived from the buffer's item size, so e.g. a contiguous
+    ``float32`` array is split into blocks of roughly ``block_size`` bytes
+    instead of ``block_size`` rows.
     """
     if block_size <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}")
     one_block = []
-    current_size = 0
+    current_bytes = 0
     for l_buf, r_buf in zip(local_buffers, remote_buffer_refs):
         size = len(l_buf)
+        itemsize = _buffer_itemsize(l_buf)
         offset = 0
         while offset < size:
-            take = min(block_size - current_size, size - offset)
+            budget_units = max(1, (block_size - current_bytes) // itemsize)
+            if one_block and current_bytes + itemsize > block_size:
+                # no room left in the current block for even one unit
+                yield one_block
+                one_block = []
+                current_bytes = 0
+                budget_units = max(1, block_size // itemsize)
+            take = min(budget_units, size - offset)
             one_block.append(
                 (r_buf.address, r_buf.uid, offset, take, l_buf[offset : offset + take])
             )
             offset += take
-            current_size += take
-            if current_size == block_size:
+            current_bytes += take * itemsize
+            if current_bytes >= block_size:
                 yield one_block
                 one_block = []
-                current_size = 0
+                current_bytes = 0
     if one_block:
         yield one_block
 
@@ -610,7 +658,12 @@ class IndigenActorContext(BaseActorContext):
             await self._run_transfer(
                 _send_block,
                 _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size),
-                _transfer_window(block_size),
+                # overlapping destinations must be written in issue order
+                (
+                    _transfer_window(block_size)
+                    if not _has_duplicate_destinations(remote_buffer_refs)
+                    else 1
+                ),
                 deadline,
                 timeout,
             )
@@ -654,6 +707,10 @@ class IndigenActorContext(BaseActorContext):
                 if deadline is not None and loop.time() >= deadline:
                     raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
                 file_data = await file_obj.read(block_size)  # type: ignore
+                if deadline is not None and loop.time() >= deadline:
+                    # the read itself cannot be interrupted, but a slow read
+                    # (including one returning EOF) must not report success
+                    raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
                 if not file_data:
                     break
                 one_block_data.append((remote_ref.address, remote_ref.uid, file_data))
@@ -662,5 +719,7 @@ class IndigenActorContext(BaseActorContext):
                     await _send_file_block(one_block_data)
                     one_block_data = []
                     current_file_size = 0
+        if deadline is not None and loop.time() >= deadline:
+            raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
         if current_file_size > 0:
             await _send_file_block(one_block_data)
