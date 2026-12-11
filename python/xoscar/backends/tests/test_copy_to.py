@@ -1,0 +1,307 @@
+# Copyright 2022-2025 XProbe Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import asyncio
+
+import numpy as np
+import pytest
+
+from ...core import BufferRef
+from ..context import (
+    DEFAULT_TRANSFER_BLOCK_SIZE,
+    IndigenActorContext,
+    _iter_transfer_blocks,
+    _resolve_transfer_timeout,
+)
+from ..message import CopyToBuffersMessage, new_message_id
+from ..pool import AbstractActorPool
+
+MB = 1024 * 1024
+
+
+class _FakeRef:
+    def __init__(self, address, uid):
+        self.address = address
+        self.uid = uid
+
+
+def _collect(local_buffers, remote_buffer_refs, block_size):
+    return list(_iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size))
+
+
+def test_iter_transfer_blocks_single_buffer():
+    ref = _FakeRef("addr", b"uid")
+    data = bytes(range(256)) * 4  # 1024 bytes
+    blocks = _collect([data], [ref], 256)
+    assert len(blocks) == 4
+    for i, one_block in enumerate(blocks):
+        assert len(one_block) == 1
+        addr, uid, offset, length, chunk = one_block[0]
+        assert (addr, uid) == ("addr", b"uid")
+        assert offset == i * 256
+        assert length == 256
+        assert chunk == data[i * 256 : (i + 1) * 256]
+
+
+def test_iter_transfer_blocks_partial_tail():
+    ref = _FakeRef("addr", b"uid")
+    data = b"x" * 1000
+    blocks = _collect([data], [ref], 256)
+    assert len(blocks) == 4
+    assert [b[0][2] for b in blocks] == [0, 256, 512, 768]
+    assert [b[0][3] for b in blocks] == [256, 256, 256, 232]
+    assert b"".join(b[0][4] for b in blocks) == data
+
+
+def test_iter_transfer_blocks_packs_small_buffers():
+    refs = [_FakeRef("addr", b"u1"), _FakeRef("addr", b"u2")]
+    blocks = _collect([b"a" * 100, b"b" * 100], refs, 256)
+    assert len(blocks) == 1
+    assert len(blocks[0]) == 2
+    assert b"".join(b[4] for b in blocks[0]) == b"a" * 100 + b"b" * 100
+
+
+def test_iter_transfer_blocks_multiple_buffers_boundary():
+    refs = [_FakeRef("addr", b"u1"), _FakeRef("addr", b"u2")]
+    blocks = _collect([b"a" * 200, b"b" * 200], refs, 256)
+    assert len(blocks) == 2
+    assert blocks[0][0][2:] == (0, 200, b"a" * 200)
+    assert blocks[0][1][2:] == (0, 56, b"b" * 56)
+    assert blocks[1][0][2:] == (56, 144, b"b" * 144)
+
+
+def test_iter_transfer_blocks_numpy_views():
+    ref = _FakeRef("addr", b"uid")
+    arr = np.arange(1024, dtype=np.uint8)
+    blocks = _collect([arr], [ref], 256)
+    assert len(blocks) == 4
+    for one_block in blocks:
+        assert np.shares_memory(one_block[0][4], arr)
+
+
+def test_iter_transfer_blocks_exact_block_multiple():
+    ref = _FakeRef("addr", b"uid")
+    data = b"z" * (DEFAULT_TRANSFER_BLOCK_SIZE * 2)
+    blocks = _collect([data], [ref], DEFAULT_TRANSFER_BLOCK_SIZE)
+    assert len(blocks) == 2
+    assert all(b[0][3] == DEFAULT_TRANSFER_BLOCK_SIZE for b in blocks)
+
+
+def test_transfer_window(monkeypatch):
+    import xoscar.backends.context as ctx_module
+
+    monkeypatch.setattr(ctx_module, "DEFAULT_TRANSFER_WINDOW", 16)
+    monkeypatch.setattr(ctx_module, "DEFAULT_TRANSFER_MAX_INFLIGHT_BYTES", 64 * MB)
+    assert ctx_module._transfer_window(4 * MB) == 16
+    assert ctx_module._transfer_window(5 * MB) == 12
+    assert ctx_module._transfer_window(1 * MB) == 16
+    # a block larger than the byte budget still has to make progress
+    assert ctx_module._transfer_window(256 * MB) == 1
+    # disabling the byte cap keeps the block-count window
+    monkeypatch.setattr(ctx_module, "DEFAULT_TRANSFER_MAX_INFLIGHT_BYTES", 0)
+    assert ctx_module._transfer_window(256 * MB) == 16
+
+
+def test_env_int_parsing():
+    import os
+
+    import xoscar.backends.context as ctx_module
+
+    assert ctx_module._env_int("XOSCAR_TRANSFER_TEST_MISSING", 16) == 16
+    os.environ["XOSCAR_TRANSFER_TEST_BAD"] = "not-a-number"
+    try:
+        # invalid values fall back to the default instead of crashing imports
+        assert ctx_module._env_int("XOSCAR_TRANSFER_TEST_BAD", 16) == 16
+    finally:
+        os.environ.pop("XOSCAR_TRANSFER_TEST_BAD", None)
+
+
+def test_resolve_transfer_timeout(monkeypatch):
+    monkeypatch.delenv("XOSCAR_TRANSFER_TIMEOUT", raising=False)
+    assert _resolve_transfer_timeout(None) is None
+    monkeypatch.setenv("XOSCAR_TRANSFER_TIMEOUT", "2.5")
+    assert _resolve_transfer_timeout(None) == 2.5
+    monkeypatch.setenv("XOSCAR_TRANSFER_TIMEOUT", "not-a-number")
+    assert _resolve_transfer_timeout(None) is None
+    monkeypatch.setenv("XOSCAR_TRANSFER_TIMEOUT", "-1")
+    assert _resolve_transfer_timeout(None) is None
+    assert _resolve_transfer_timeout(3) == 3.0
+    assert _resolve_transfer_timeout(0) is None
+
+
+def test_iter_transfer_blocks_rejects_non_positive_block_size():
+    ref = _FakeRef("addr", b"uid")
+    with pytest.raises(ValueError):
+        _collect([b"abc"], [ref], 0)
+    with pytest.raises(ValueError):
+        _collect([b"abc"], [ref], -1)
+
+
+def test_resolve_transfer_timeout_non_finite():
+    assert _resolve_transfer_timeout(float("nan")) is None
+    assert _resolve_transfer_timeout(float("inf")) is None
+
+
+async def test_handle_copy_to_buffers_message_bytes_into_numpy():
+    buf = np.zeros(8, dtype=np.uint8)
+    ref = BufferRef.create(buf, "addr", new_message_id())
+    message = CopyToBuffersMessage(
+        new_message_id(), [(ref.address, ref.uid, 0, 4, b"\x07" * 4)]
+    )
+    result = await AbstractActorPool.handle_copy_to_buffers_message(None, message)
+    assert result.result is True
+    assert buf[:4].tolist() == [7, 7, 7, 7]
+    assert buf[4:].tolist() == [0, 0, 0, 0]
+
+
+async def test_handle_copy_to_buffers_message_reports_type_mismatch():
+    class _BadBuffer:
+        def __setitem__(self, key, value):
+            raise TypeError("not writable")
+
+    buf = _BadBuffer()
+    ref = BufferRef.create(buf, "addr", new_message_id())
+    message = CopyToBuffersMessage(
+        new_message_id(), [(ref.address, ref.uid, 0, 4, b"\x07" * 4)]
+    )
+    with pytest.raises(TypeError, match="cannot write"):
+        await AbstractActorPool.handle_copy_to_buffers_message(None, message)
+
+
+async def test_run_transfer_bounded_concurrency():
+    ctx = IndigenActorContext()
+    active = 0
+    max_active = 0
+    done = []
+
+    async def send(item):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(item[0])
+            done.append(item[1])
+        finally:
+            active -= 1
+
+    items = [(0.01 if i % 2 else 0.02, i) for i in range(10)]
+    await IndigenActorContext._run_transfer(ctx, send, items, 3, None, None)
+    assert max_active <= 3
+    assert max_active > 1
+    assert sorted(done) == list(range(10))
+
+
+async def test_run_transfer_failure_cancels_pending():
+    ctx = IndigenActorContext()
+    cancelled = []
+
+    async def send(item):
+        if item == 0:
+            await asyncio.sleep(0.01)
+            raise RuntimeError("boom")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(item)
+            raise
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await IndigenActorContext._run_transfer(
+            ctx, send, [0, 1, 2, 3, 4, 5], 3, None, None
+        )
+    assert cancelled
+
+
+async def test_run_transfer_timeout():
+    ctx = IndigenActorContext()
+
+    async def send(item):
+        await asyncio.sleep(10)
+
+    loop = asyncio.get_running_loop()
+    with pytest.raises(asyncio.TimeoutError):
+        await IndigenActorContext._run_transfer(
+            ctx, send, [0, 1, 2, 3], 2, loop.time() + 0.05, 0.05
+        )
+
+
+async def test_wait_transfer_expired_deadline_task():
+    ctx = IndigenActorContext()
+
+    async def slow_step():
+        await asyncio.sleep(10)
+
+    loop = asyncio.get_running_loop()
+    started = loop.time() - 1  # deadline already passed
+    with pytest.raises(asyncio.TimeoutError):
+        await IndigenActorContext._wait_transfer(ctx, slow_step(), started, 1.0)
+
+
+async def test_call_with_client_cleans_future_on_cancel():
+    from ..core import ActorCallerThreadLocal
+    from ..message import SendMessage, new_message_id
+
+    class _FakeClient:
+        dest_address = "fake"
+        closed = False
+
+        async def send(self, message):
+            await asyncio.sleep(10)
+
+    caller = ActorCallerThreadLocal()
+    client = _FakeClient()
+    caller._client_to_message_futures[client] = {}
+    pending = asyncio.create_task(
+        caller.call_with_client(client, SendMessage(new_message_id(), content=None))
+    )
+    await asyncio.sleep(0.02)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert caller._client_to_message_futures[client] == {}
+
+
+async def test_wait_transfer_cancels_step_on_outer_cancel():
+    ctx = IndigenActorContext()
+    cancelled = []
+
+    async def slow_step():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    loop = asyncio.get_running_loop()
+    pump = asyncio.create_task(
+        IndigenActorContext._wait_transfer(ctx, slow_step(), loop.time() + 10, 10)
+    )
+    await asyncio.sleep(0.02)
+    pump.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pump
+    assert cancelled
+
+
+async def test_wait_transfer_propagates_step_failure():
+    ctx = IndigenActorContext()
+
+    async def failing_step():
+        raise RuntimeError("block failed")
+
+    loop = asyncio.get_running_loop()
+    with pytest.raises(RuntimeError, match="block failed"):
+        await IndigenActorContext._wait_transfer(
+            ctx, failing_step(), loop.time() + 10, 10
+        )

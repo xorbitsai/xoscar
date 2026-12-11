@@ -16,6 +16,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
+import os
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple, Type, Union
 
@@ -49,7 +53,106 @@ from .message import (
 )
 from .router import Router
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_TRANSFER_BLOCK_SIZE = 4 * 1024**2
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r, using %s", name, raw, default)
+        return default
+
+
+# Maximum number of blocks kept in flight by a single ``copy_to`` call.
+# A larger window amortizes the per-block RTT and per-message protocol cost
+# over more blocks, at the price of a larger peak memory footprint. The value
+# is clamped to [1, 64] so that a typo cannot create thousands of tasks.
+DEFAULT_TRANSFER_WINDOW = min(max(_env_int("XOSCAR_TRANSFER_WINDOW", 16), 1), 64)
+# Upper bound of in-flight bytes per ``copy_to`` call. It is combined with
+# ``DEFAULT_TRANSFER_WINDOW`` to derive the effective window when the block
+# size is large (e.g. window=4 for 16 MiB blocks). A non-positive value
+# disables the byte cap.
+DEFAULT_TRANSFER_MAX_INFLIGHT_BYTES = _env_int(
+    "XOSCAR_TRANSFER_MAX_INFLIGHT_BYTES", 64 * 1024**2
+)
+
+
+def _transfer_window(block_size: int) -> int:
+    """Return how many blocks a single ``copy_to`` call sends concurrently."""
+    window = max(1, DEFAULT_TRANSFER_WINDOW)
+    if DEFAULT_TRANSFER_MAX_INFLIGHT_BYTES > 0 and block_size > 0:
+        window = min(window, max(1, DEFAULT_TRANSFER_MAX_INFLIGHT_BYTES // block_size))
+    return int(window)
+
+
+def _resolve_transfer_timeout(timeout: Optional[float]) -> Optional[float]:
+    """Resolve the overall deadline of a ``copy_to`` call, in seconds.
+
+    ``None`` falls back to the ``XOSCAR_TRANSFER_TIMEOUT`` environment
+    variable. A missing or non-positive value disables the deadline.
+    """
+    if timeout is None:
+        raw = os.environ.get("XOSCAR_TRANSFER_TIMEOUT")
+        if not raw:
+            return None
+        try:
+            timeout = float(raw)
+        except ValueError:
+            logger.warning("Invalid XOSCAR_TRANSFER_TIMEOUT %r, ignoring", raw)
+            return None
+    if timeout <= 0 or not math.isfinite(timeout):
+        return None
+    return float(timeout)
+
+
+_no_deadline_warned: set = set()
+
+
+def _warn_no_deadline(channel: str) -> None:
+    """Warn (once per channel type) that the deadline cannot be enforced."""
+    if channel not in _no_deadline_warned:
+        _no_deadline_warned.add(channel)
+        logger.warning(
+            "copy_to timeout is not enforced for %s channels: cancelling an "
+            "in-flight buffer send could desynchronize the cached channel",
+            channel,
+        )
+
+
+def _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size):
+    """Yield blocks of ``(addr, uid, offset, length, data)`` tuples.
+
+    Slicing is done by offset only. The previous implementation reassigned
+    ``l_buf = l_buf[remain:]`` for every block, which copies the whole
+    remaining payload each time and is therefore O(n^2) for non-view buffers
+    such as ``bytes`` or ``bytearray``.
+    """
+    if block_size <= 0:
+        raise ValueError(f"block_size must be positive, got {block_size}")
+    one_block = []
+    current_size = 0
+    for l_buf, r_buf in zip(local_buffers, remote_buffer_refs):
+        size = len(l_buf)
+        offset = 0
+        while offset < size:
+            take = min(block_size - current_size, size - offset)
+            one_block.append(
+                (r_buf.address, r_buf.uid, offset, take, l_buf[offset : offset + take])
+            )
+            offset += take
+            current_size += take
+            if current_size == block_size:
+                yield one_block
+                one_block = []
+                current_size = 0
+    if one_block:
+        yield one_block
 
 
 @dataslots
@@ -389,21 +492,105 @@ class IndigenActorContext(BaseActorContext):
             raise RuntimeError("Cannot run `copy_to` when enabling proxy")
         return await self._get_copy_to_client(router, address)
 
+    async def _wait_transfer(self, waitable, deadline, timeout):
+        """Await one transfer step, enforcing the optional overall deadline.
+
+        ``asyncio.wait`` is used instead of ``asyncio.wait_for`` on purpose:
+        it does not create an extra inner task and it is not affected by the
+        ``wait_for`` cancellation race on Python 3.10/3.11 (gh-86296). The
+        in-flight step is always cancelled and consumed when the deadline
+        expires or the caller itself is cancelled.
+        """
+        if deadline is None:
+            return await waitable
+        loop = asyncio.get_running_loop()
+        task = (
+            waitable
+            if isinstance(waitable, asyncio.Future)
+            else asyncio.ensure_future(waitable)
+        )
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
+        try:
+            done, _ = await asyncio.wait((task,), timeout=remaining)
+        except BaseException:
+            # the surrounding copy_to coroutine is being cancelled
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        if not done:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
+        return task.result()
+
+    async def _run_transfer(self, send, items, window, deadline, timeout):
+        """Send ``items`` with at most ``window`` blocks in flight.
+
+        A bounded window amortizes the per-block RTT and per-message protocol
+        cost over the window. The peak memory of a call is bounded by roughly
+        two windows worth of payload: the blocks held by the pending tasks plus
+        the frames already handed to the socket write buffer before ``drain()``.
+        If a block fails (or the deadline expires), the remaining blocks are
+        cancelled.
+
+        NOTE: concurrent sends on one channel are safe because
+        ``SocketChannel.send`` serializes a message and writes the whole frame
+        with synchronous ``write_buffers`` calls before awaiting ``drain()``;
+        frames therefore cannot interleave. Keep that invariant (do not add
+        awaits inside ``write_buffers``/frame writing).
+        """
+        loop = asyncio.get_running_loop()
+        pending: deque = deque()
+        try:
+            for item in items:
+                if deadline is not None and loop.time() >= deadline:
+                    raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
+                pending.append(asyncio.create_task(send(item)))
+                if len(pending) >= window:
+                    await self._wait_transfer(pending.popleft(), deadline, timeout)
+                else:
+                    # slicing/serializing a block runs synchronously; yield so
+                    # other tasks (including the response listener) can run
+                    await asyncio.sleep(0)
+            while pending:
+                await self._wait_transfer(pending.popleft(), deadline, timeout)
+        except BaseException:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            raise
+
     async def copy_to_buffers(
         self,
         local_buffers: list,
         remote_buffer_refs: List[BufferRef],
         block_size: Optional[int] = None,
+        timeout: Optional[float] = None,
     ):
+        timeout = _resolve_transfer_timeout(timeout)
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
         address = remote_buffer_refs[0].address
-        client = await self._get_client(address)
+        # the connection setup is part of the overall deadline
+        client = await self._wait_transfer(self._get_client(address), deadline, timeout)
         if isinstance(client, NixlClient):
+            if timeout is not None:
+                # A stalled NIXL write is awaited behind a shielded task, so the
+                # deadline cannot preempt it safely.
+                _warn_no_deadline("NIXL")
             return await client.copy_buffers(
                 local_buffers,
                 remote_buffer_refs,
                 lambda message: self._call_with_client(client, message),
             )
         elif isinstance(client, UCXClient):
+            if timeout is not None:
+                _warn_no_deadline("UCX")
             message = [(buf.address, buf.uid) for buf in remote_buffer_refs]
             result = await self._call_send_buffers(
                 client,
@@ -412,76 +599,68 @@ class IndigenActorContext(BaseActorContext):
             )
             self._process_result_message(result)  # type: ignore
         else:
-            # ``local_buffers`` will be divided into buffers of the specified block size for transmission.
-            # Smaller buffers will be accumulated and sent together,
-            # while larger buffers will be divided and sent.
-            current_buf_size = 0
-            one_block_data = []
             block_size = block_size or DEFAULT_TRANSFER_BLOCK_SIZE
-            for i, (l_buf, r_buf) in enumerate(zip(local_buffers, remote_buffer_refs)):
-                if current_buf_size + len(l_buf) < block_size:
-                    one_block_data.append(
-                        (r_buf.address, r_buf.uid, 0, len(l_buf), l_buf)
-                    )
-                    current_buf_size += len(l_buf)
-                    continue
-                last_start = 0
-                while current_buf_size + len(l_buf) > block_size:
-                    remain = block_size - current_buf_size
-                    one_block_data.append(
-                        (r_buf.address, r_buf.uid, last_start, remain, l_buf[:remain])
-                    )
-                    result = await self._call_with_client(
-                        client, self._gen_copy_to_buffers_message(one_block_data)
-                    )
-                    self._process_result_message(result)  # type: ignore
-                    one_block_data = []
-                    current_buf_size = 0
-                    last_start += remain
-                    l_buf = l_buf[remain:]
 
-                if len(l_buf) > 0:
-                    one_block_data.append(
-                        (r_buf.address, r_buf.uid, last_start, len(l_buf), l_buf)
-                    )
-                    current_buf_size = len(l_buf)
-
-            if one_block_data:
+            async def _send_block(one_block):
                 result = await self._call_with_client(
-                    client, self._gen_copy_to_buffers_message(one_block_data)
+                    client, self._gen_copy_to_buffers_message(one_block)
                 )
                 self._process_result_message(result)  # type: ignore
+
+            await self._run_transfer(
+                _send_block,
+                _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size),
+                _transfer_window(block_size),
+                deadline,
+                timeout,
+            )
 
     async def copy_to_fileobjs(
         self,
         local_fileobjs: List[AioFileObject],
         remote_fileobj_refs: List[FileObjectRef],
         block_size: Optional[int] = None,
+        timeout: Optional[float] = None,
     ):
+        # NOTE: the file-object protocol has no offset/sequence number, the
+        # target actor appends each received chunk with ``AioFileObject.write``
+        # from the order the messages are processed. Unlike buffer transfers
+        # the blocks therefore must be sent strictly one at a time -- sending
+        # them concurrently would allow out-of-order writes/corruption.
         address = remote_fileobj_refs[0].address
-        client = await self._get_client(address)
         block_size = block_size or DEFAULT_TRANSFER_BLOCK_SIZE
+        timeout = _resolve_transfer_timeout(timeout)
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        # the connection setup is part of the overall deadline
+        client = await self._wait_transfer(self._get_client(address), deadline, timeout)
+
+        async def _send_file_block(one_block_data):
+            if deadline is not None and loop.time() >= deadline:
+                raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
+            result = await self._wait_transfer(
+                self._call_with_client(
+                    client, self._gen_copy_to_fileobjs_message(one_block_data)
+                ),
+                deadline,
+                timeout,
+            )
+            self._process_result_message(result)  # type: ignore
+
         one_block_data = []
         current_file_size = 0
         for file_obj, remote_ref in zip(local_fileobjs, remote_fileobj_refs):
             while True:
+                if deadline is not None and loop.time() >= deadline:
+                    raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
                 file_data = await file_obj.read(block_size)  # type: ignore
-                if file_data:
-                    one_block_data.append(
-                        (remote_ref.address, remote_ref.uid, file_data)
-                    )
-                    current_file_size += len(file_data)
-                    if current_file_size >= block_size:
-                        message = self._gen_copy_to_fileobjs_message(one_block_data)
-                        result = await self._call_with_client(client, message)
-                        self._process_result_message(result)  # type: ignore
-                        one_block_data.clear()
-                        current_file_size = 0
-                else:
+                if not file_data:
                     break
-
+                one_block_data.append((remote_ref.address, remote_ref.uid, file_data))
+                current_file_size += len(file_data)
+                if current_file_size >= block_size:
+                    await _send_file_block(one_block_data)
+                    one_block_data = []
+                    current_file_size = 0
         if current_file_size > 0:
-            message = self._gen_copy_to_fileobjs_message(one_block_data)
-            result = await self._call_with_client(client, message)
-            self._process_result_message(result)  # type: ignore
-            one_block_data.clear()
+            await _send_file_block(one_block_data)
