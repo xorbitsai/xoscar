@@ -160,7 +160,11 @@ class ActorCallerThreadLocal:
                 pass
 
     async def call_with_client(
-        self, client: Client, message: _MessageBase, wait: bool = True
+        self,
+        client: Client,
+        message: _MessageBase,
+        wait: bool = True,
+        ordered: bool = False,
     ) -> ResultMessage | ErrorMessage | asyncio.Future:
         message_futures = self._client_to_message_futures.get(client)
         if message_futures is None or client.closed:
@@ -172,7 +176,11 @@ class ActorCallerThreadLocal:
         with Timer() as timer:
             try:
                 try:
-                    await client.send(message)
+                    # keep the old single-argument call for third-party clients
+                    if ordered:
+                        await client.send(message, ordered=True)
+                    else:
+                        await client.send(message)
                 except ConnectionError:
                     try:
                         await client.close()

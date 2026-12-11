@@ -44,7 +44,14 @@ logger = logging.getLogger(__name__)
 
 
 class SocketChannel(Channel):
-    __slots__ = "reader", "writer", "_channel_type", "_send_lock", "_recv_lock"
+    __slots__ = (
+        "reader",
+        "writer",
+        "_channel_type",
+        "_send_lock",
+        "_recv_lock",
+        "_ordered_send_lock",
+    )
 
     name = "socket"
 
@@ -68,6 +75,10 @@ class SocketChannel(Channel):
 
         self._send_lock = asyncio.Lock()
         self._recv_lock = asyncio.Lock()
+        # orders frame writes: serialization may yield to the executor (e.g. for
+        # messages with many buffers) and without this lock a later frame could
+        # reach the wire first, reordering writes to overlapping destinations
+        self._ordered_send_lock = asyncio.Lock()
 
     @property
     @implements(Channel.type)
@@ -75,15 +86,23 @@ class SocketChannel(Channel):
         return self._channel_type  # type: ignore
 
     @implements(Channel.send)
-    async def send(self, message: Any):
+    async def send(self, message: Any, ordered: bool = False):
         # get buffers
         compress = self.compression or 0
         serializer = AioSerializer(message, compress=compress)
-        buffers = await serializer.run()
 
         try:
-            # write buffers
-            write_buffers(self.writer, buffers)
+            if ordered:
+                # hold the lock around serialization and the frame write so
+                # frames hit the wire in submission order; drain() stays
+                # outside so replies/frames can still be pipelined
+                async with self._ordered_send_lock:
+                    buffers = await serializer.run()
+                    write_buffers(self.writer, buffers)
+            else:
+                buffers = await serializer.run()
+                # write buffers
+                write_buffers(self.writer, buffers)
             async with self._send_lock:
                 # add lock, or when parallel send,
                 # assertion error may be raised
@@ -496,7 +515,7 @@ class UnixSocketClient(Client):
         process_index = UnixSocketClient._get_process_index(dest_address)
         path = kwargs.pop("path", _gen_unix_socket_default_path(process_index))
         try:
-            (reader, writer) = await asyncio.open_unix_connection(path, **kwargs)
+            reader, writer = await asyncio.open_unix_connection(path, **kwargs)
         except FileNotFoundError:
             raise ConnectionRefusedError(
                 "Cannot connect unix socket due to file not exists"

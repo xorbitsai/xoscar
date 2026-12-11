@@ -24,7 +24,6 @@ from ..context import (
     DEFAULT_TRANSFER_BLOCK_SIZE,
     IndigenActorContext,
     _buffer_itemsize,
-    _has_duplicate_destinations,
     _iter_transfer_blocks,
     _resolve_transfer_timeout,
     _warn_no_deadline,
@@ -209,29 +208,74 @@ def test_iter_transfer_blocks_bytes_budget_for_multi_byte_items():
     assert covered == rows
 
 
-def test_has_duplicate_destinations():
-    ref_a = _FakeRef("addr", b"a")
-    ref_b = _FakeRef("addr", b"b")
-    assert not _has_duplicate_destinations([ref_a, ref_b])
-    assert _has_duplicate_destinations([ref_a, ref_b, ref_a])
-
-
-async def test_overlapping_destinations_disable_window(monkeypatch):
+async def test_copy_to_buffers_sends_ordered_blocks(monkeypatch):
     ctx = IndigenActorContext()
-    captured = {}
+    ordered_flags = []
 
     async def fake_get_client(self, address):
         return object()
 
+    async def fake_call_with_client(self, client, message, wait=True, ordered=False):
+        ordered_flags.append(ordered)
+        return object()
+
     async def fake_run_transfer(self, send, items, window, deadline, timeout):
-        captured["window"] = window
+        for item in items:
+            await send(item)
 
     monkeypatch.setattr(IndigenActorContext, "_get_client", fake_get_client)
+    monkeypatch.setattr(IndigenActorContext, "_call_with_client", fake_call_with_client)
+    monkeypatch.setattr(
+        IndigenActorContext, "_process_result_message", staticmethod(lambda msg: None)
+    )
     monkeypatch.setattr(IndigenActorContext, "_run_transfer", fake_run_transfer)
     ref = _FakeRef("addr", b"uid")
-    buf = np.zeros(4, dtype=np.uint8)
-    await ctx.copy_to_buffers([buf, buf], [ref, ref], block_size=4)
-    assert captured["window"] == 1
+    await ctx.copy_to_buffers([b"abcd"], [ref], block_size=2)
+    # every block frame must be submitted in order, regardless of UIDs
+    assert ordered_flags == [True, True]
+
+
+async def test_socket_channel_ordered_send_keeps_frame_order(monkeypatch):
+    import xoscar.backends.communication.socket as socket_module
+
+    writes = []
+
+    class _FakeSerializer:
+        def __init__(self, message, compress=0):
+            self.message = message
+
+        async def run(self):
+            data, delay = self.message
+            await asyncio.sleep(delay)
+            return [data]
+
+    class _FakeWriter:
+        def is_closing(self):
+            return False
+
+        async def drain(self):
+            pass
+
+    def fake_write_buffers(writer, buffers):
+        writes.extend(buffers)
+
+    monkeypatch.setattr(socket_module, "AioSerializer", _FakeSerializer)
+    monkeypatch.setattr(socket_module, "write_buffers", fake_write_buffers)
+    channel = socket_module.SocketChannel(None, _FakeWriter())
+    await asyncio.gather(
+        channel.send((b"slow", 0.02), ordered=True),
+        channel.send((b"fast", 0), ordered=True),
+    )
+    assert writes == [b"slow", b"fast"]
+
+    # without the ordering flag a yielding serialization can be overtaken
+    writes.clear()
+    channel = socket_module.SocketChannel(None, _FakeWriter())
+    await asyncio.gather(
+        channel.send((b"slow", 0.02)),
+        channel.send((b"fast", 0)),
+    )
+    assert writes == [b"fast", b"slow"]
 
 
 async def test_copy_to_fileobjs_deadline_after_eof(monkeypatch):

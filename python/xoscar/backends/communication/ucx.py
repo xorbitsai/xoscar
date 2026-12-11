@@ -286,7 +286,8 @@ class UCXChannel(Channel):
         return ChannelType.remote
 
     @implements(Channel.send)
-    async def send(self, message: Any):
+    async def send(self, message: Any, ordered: bool = False):
+        # UCX does not support copy_to block windowing, so ``ordered`` is a no-op
         if self.closed:
             raise ChannelClosed("UCX Endpoint is closed, unable to send message")
 

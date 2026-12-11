@@ -142,24 +142,6 @@ def _buffer_itemsize(l_buf) -> int:
     return max(1, nbytes // size)
 
 
-def _has_duplicate_destinations(remote_buffer_refs) -> bool:
-    """Whether two local buffers target the same remote buffer.
-
-    Blocks are written at the local offset, so two entries pointing at the
-    same remote ``(address, uid)`` can overlap (both start at offset 0). For
-    those transfers the blocks must be written in issue order to keep the
-    historical "last write wins" behavior, which is why the caller disables
-    the transfer window in that case.
-    """
-    seen = set()
-    for ref in remote_buffer_refs:
-        key = (ref.address, ref.uid)
-        if key in seen:
-            return True
-        seen.add(key)
-    return False
-
-
 def _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size):
     """Yield blocks of ``(addr, uid, offset, length, data)`` tuples.
 
@@ -238,10 +220,16 @@ class IndigenActorContext(BaseActorContext):
         )
 
     async def _call_with_client(
-        self, client: Client, message: _MessageBase, wait: bool = True
+        self,
+        client: Client,
+        message: _MessageBase,
+        wait: bool = True,
+        ordered: bool = False,
     ) -> Union[ResultMessage, ErrorMessage, asyncio.Future]:
         # NOTE: used by copyto, cannot support proxy
-        return await self._caller.call_with_client(client, message, wait)
+        return await self._caller.call_with_client(
+            client, message, wait, ordered=ordered
+        )
 
     async def _call_send_buffers(
         self,
@@ -650,20 +638,21 @@ class IndigenActorContext(BaseActorContext):
             block_size = block_size or DEFAULT_TRANSFER_BLOCK_SIZE
 
             async def _send_block(one_block):
+                # ordered=True keeps the frame write order equal to the block
+                # order, so overlapping destinations (including distinct UIDs
+                # aliasing the same backing memory) are written in the same
+                # order as the serial implementation; replies still pipeline
                 result = await self._call_with_client(
-                    client, self._gen_copy_to_buffers_message(one_block)
+                    client,
+                    self._gen_copy_to_buffers_message(one_block),
+                    ordered=True,
                 )
                 self._process_result_message(result)  # type: ignore
 
             await self._run_transfer(
                 _send_block,
                 _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size),
-                # overlapping destinations must be written in issue order
-                (
-                    _transfer_window(block_size)
-                    if not _has_duplicate_destinations(remote_buffer_refs)
-                    else 1
-                ),
+                _transfer_window(block_size),
                 deadline,
                 timeout,
             )
