@@ -23,6 +23,7 @@ from ...errors import ServerClosed
 from ..context import (
     DEFAULT_TRANSFER_BLOCK_SIZE,
     IndigenActorContext,
+    _block_payload_bytes,
     _buffer_itemsize,
     _iter_transfer_blocks,
     _resolve_transfer_timeout,
@@ -219,7 +220,9 @@ async def test_copy_to_buffers_sends_ordered_blocks(monkeypatch):
         ordered_flags.append(ordered)
         return object()
 
-    async def fake_run_transfer(self, send, items, window, deadline, timeout):
+    async def fake_run_transfer(
+        self, send, items, window, deadline, timeout, max_bytes=None, size_of=None
+    ):
         for item in items:
             await send(item)
 
@@ -566,3 +569,73 @@ async def test_listen_deserialize_failure_sets_exception():
     caller._client_to_message_futures[client] = {message_id: future}
     await caller._listen(client)
     assert isinstance(future.exception(), ValueError)
+
+
+def test_block_payload_bytes():
+    ref = _FakeRef("addr", b"uid")
+    arr = np.zeros((3, 2), dtype=np.float32)
+    blocks = _collect([arr], [ref], 8)  # one float32 row (8 bytes) per block
+    assert len(blocks) == 3
+    assert _block_payload_bytes(blocks[0]) == 8
+    blocks = _collect([b"abcd", b"ef"], [_FakeRef("addr", b"u2")], 2)
+    assert _block_payload_bytes(blocks[0]) == 2
+
+
+async def test_run_transfer_respects_actual_byte_budget():
+    ctx = IndigenActorContext()
+    active = 0
+    max_active = 0
+
+    async def send(item):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+
+    block_mb = 8
+    items = [{"size": block_mb * MB} for _ in range(12)]
+    await IndigenActorContext._run_transfer(
+        ctx,
+        send,
+        items,
+        16,
+        None,
+        None,
+        max_bytes=64 * MB,
+        size_of=lambda item: item["size"],
+    )
+    # 8 MiB blocks: at most 8 blocks (64 MiB) may be in flight at once
+    assert max_active == 8
+
+
+async def test_run_transfer_oversized_block_runs_alone():
+    ctx = IndigenActorContext()
+    active = 0
+    oversized_active = None
+
+    async def send(item):
+        nonlocal active, oversized_active
+        active += 1
+        if item["size"] > 64 * MB:
+            oversized_active = active
+        await asyncio.sleep(0.005)
+        active -= 1
+
+    items = [
+        {"size": 1 * MB},
+        {"size": 1 * MB},
+        {"size": 128 * MB},
+        {"size": 1 * MB},
+    ]
+    await IndigenActorContext._run_transfer(
+        ctx,
+        send,
+        items,
+        16,
+        None,
+        None,
+        max_bytes=64 * MB,
+        size_of=lambda item: item["size"],
+    )
+    assert oversized_active == 1

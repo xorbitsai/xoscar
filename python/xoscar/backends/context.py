@@ -142,6 +142,23 @@ def _buffer_itemsize(l_buf) -> int:
     return max(1, nbytes // size)
 
 
+def _block_payload_bytes(one_block) -> int:
+    """Return the actual payload size of a block produced by
+    :func:`_iter_transfer_blocks`.
+
+    ``len()`` of a buffer slice is not the payload size for multi-byte items,
+    so the in-flight byte budget must sum ``memoryview(...).nbytes`` (or
+    ``len()`` for buffers that do not expose a memoryview).
+    """
+    total = 0
+    for _, _, _, _, data in one_block:
+        try:
+            total += memoryview(data).nbytes
+        except TypeError:
+            total += len(data)
+    return total
+
+
 def _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size):
     """Yield blocks of ``(addr, uid, offset, length, data)`` tuples.
 
@@ -563,13 +580,19 @@ class IndigenActorContext(BaseActorContext):
             raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
         return task.result()
 
-    async def _run_transfer(self, send, items, window, deadline, timeout):
-        """Send ``items`` with at most ``window`` blocks in flight.
+    async def _run_transfer(
+        self, send, items, window, deadline, timeout, max_bytes=None, size_of=None
+    ):
+        """Send ``items`` with a bounded window of blocks in flight.
 
         A bounded window amortizes the per-block RTT and per-message protocol
         cost over the window. The peak memory of a call is bounded by roughly
         two windows worth of payload: the blocks held by the pending tasks plus
         the frames already handed to the socket write buffer before ``drain()``.
+        When ``max_bytes`` is given, ``size_of(item)`` (the actual payload size
+        of a block) is summed over the pending blocks and a new block is only
+        started when the total stays within the budget; a block that alone
+        exceeds the budget waits until the sender is empty and then runs alone.
         If a block fails (or the deadline expires), the remaining blocks are
         cancelled.
 
@@ -581,24 +604,45 @@ class IndigenActorContext(BaseActorContext):
         """
         loop = asyncio.get_running_loop()
         pending: deque = deque()
+        pending_bytes = 0
         try:
             for item in items:
                 if deadline is not None and loop.time() >= deadline:
                     raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
-                pending.append(asyncio.create_task(send(item)))
-                if len(pending) >= window:
-                    await self._wait_transfer(pending.popleft(), deadline, timeout)
+                item_bytes = size_of(item) if size_of is not None else 0
+                if max_bytes is not None and item_bytes > max_bytes:
+                    # an oversized block can still make progress alone
+                    while pending:
+                        task, task_bytes = pending.popleft()
+                        pending_bytes -= task_bytes
+                        await self._wait_transfer(task, deadline, timeout)
                 else:
+                    while pending and (
+                        len(pending) >= window
+                        or (
+                            max_bytes is not None
+                            and pending_bytes + item_bytes > max_bytes
+                        )
+                    ):
+                        task, task_bytes = pending.popleft()
+                        pending_bytes -= task_bytes
+                        await self._wait_transfer(task, deadline, timeout)
+                pending.append((asyncio.create_task(send(item)), item_bytes))
+                pending_bytes += item_bytes
+                if len(pending) < window:
                     # slicing/serializing a block runs synchronously; yield so
                     # other tasks (including the response listener) can run
                     await asyncio.sleep(0)
             while pending:
-                await self._wait_transfer(pending.popleft(), deadline, timeout)
+                task, _ = pending.popleft()
+                await self._wait_transfer(task, deadline, timeout)
         except BaseException:
-            for task in pending:
+            for task, _ in pending:
                 task.cancel()
             if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+                await asyncio.gather(
+                    *(task for task, _ in pending), return_exceptions=True
+                )
             raise
 
     async def copy_to_buffers(
@@ -655,6 +699,12 @@ class IndigenActorContext(BaseActorContext):
                 _transfer_window(block_size),
                 deadline,
                 timeout,
+                max_bytes=(
+                    DEFAULT_TRANSFER_MAX_INFLIGHT_BYTES
+                    if DEFAULT_TRANSFER_MAX_INFLIGHT_BYTES > 0
+                    else None
+                ),
+                size_of=_block_payload_bytes,
             )
 
     async def copy_to_fileobjs(
