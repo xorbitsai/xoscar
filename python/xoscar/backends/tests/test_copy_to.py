@@ -210,16 +210,17 @@ def test_iter_transfer_blocks_bytes_budget_for_multi_byte_items():
 
 
 async def test_copy_to_buffers_sends_ordered_blocks(monkeypatch):
+    import xoscar.backends.communication.socket as socket_module
+
     ctx = IndigenActorContext()
     ordered_flags = []
 
-    class _OrderedClient:
-        supports_ordered_send = True
-        dest_address = "fake"
-        closed = False
+    # exact built-in types are what the copy_to gate accepts
+    client = object.__new__(socket_module.SocketClient)
+    client.channel = object.__new__(socket_module.SocketChannel)
 
     async def fake_get_client(self, address):
-        return _OrderedClient()
+        return client
 
     async def fake_call_with_client(self, client, message, wait=True, ordered=False):
         ordered_flags.append(ordered)
@@ -248,8 +249,7 @@ async def test_copy_to_buffers_serial_for_legacy_client(monkeypatch):
     captured = {"ordered": [], "window": None}
 
     class _LegacyClient:
-        # mimics a registered channel that only implements send(message)
-        supports_ordered_send = False
+        # mimics a registered client that only implements send(message)
         dest_address = "fake"
         closed = False
 
@@ -280,39 +280,64 @@ async def test_copy_to_buffers_serial_for_legacy_client(monkeypatch):
     assert captured["ordered"] == [False, False]
 
 
-async def test_call_with_client_legacy_send_signature():
-    class _LegacyChannel:
+async def test_copy_to_serial_for_adapted_or_subclassed_socket_clients(monkeypatch):
+    import xoscar.backends.communication.socket as socket_module
+
+    ctx = IndigenActorContext()
+    captured = {"ordered": [], "window": None}
+    current = {}
+
+    async def fake_get_client(self, address):
+        return current["client"]
+
+    async def fake_call_with_client(self, client, message, wait=True, ordered=False):
+        captured["ordered"].append(ordered)
+        return object()
+
+    async def fake_run_transfer(
+        self, send, items, window, deadline, timeout, max_bytes=None, size_of=None
+    ):
+        captured["window"] = window
+        for item in items:
+            await send(item)
+
+    monkeypatch.setattr(IndigenActorContext, "_get_client", fake_get_client)
+    monkeypatch.setattr(IndigenActorContext, "_call_with_client", fake_call_with_client)
+    monkeypatch.setattr(
+        IndigenActorContext, "_process_result_message", staticmethod(lambda msg: None)
+    )
+    monkeypatch.setattr(IndigenActorContext, "_run_transfer", fake_run_transfer)
+
+    class _DelegatingChannel:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
         async def send(self, message):
-            self.sent.append(message)
+            # old signature even though the attribute access is delegated
+            return await self._inner.send(message)
 
-    class _LegacyClient:
-        dest_address = "fake"
-        closed = False
-        supports_ordered_send = False
+    adapter_client = object.__new__(socket_module.SocketClient)
+    adapter_client.channel = _DelegatingChannel(
+        object.__new__(socket_module.SocketChannel)
+    )
 
+    class _LegacySocketClient(socket_module.SocketClient):
         def __init__(self):
-            self.channel = _LegacyChannel()
-            self.channel.sent = []
+            self.channel = object.__new__(socket_module.SocketChannel)
 
         async def send(self, message):
-            # the old interface: no ``ordered`` keyword on the client either
-            await self.channel.send(message)
+            return await self.channel.send(message)
 
-    caller = ActorCallerThreadLocal()
-    client = _LegacyClient()
-    caller._client_to_message_futures[client] = {}
-    future = await caller.call_with_client(
-        client,
-        CopyToBuffersMessage(new_message_id(), content=[]),
-        wait=False,
-        ordered=True,
-    )
-    assert len(client.channel.sent) == 1
-    caller._client_to_message_futures[client].pop(
-        client.channel.sent[0].message_id, None
-    )
-    if not future.done():  # pragma: no cover
-        future.cancel()
+    ref = _FakeRef("addr", b"uid")
+    for client in (adapter_client, _LegacySocketClient()):
+        current["client"] = client
+        captured["ordered"] = []
+        await ctx.copy_to_buffers([b"abcd"], [ref], block_size=2)
+        assert captured["window"] == 1
+        assert captured["ordered"] == [False, False]
 
 
 async def test_socket_channel_ordered_send_keeps_frame_order(monkeypatch):

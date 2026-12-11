@@ -54,7 +54,6 @@ class SocketChannel(Channel):
     )
 
     name = "socket"
-    supports_ordered_send = True
 
     def __init__(
         self,

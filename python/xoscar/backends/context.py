@@ -33,6 +33,7 @@ from ..errors import CannotCancelTask
 from ..utils import dataslots, fix_all_zero_ip
 from .allocate_strategy import AddressSpecified, AllocateStrategy
 from .communication import Client, DummyClient, NixlClient, UCXClient
+from .communication.socket import SocketChannel, SocketClient, UnixSocketClient
 from .core import ActorCaller
 from .message import (
     DEFAULT_PROTOCOL,
@@ -680,9 +681,14 @@ class IndigenActorContext(BaseActorContext):
             self._process_result_message(result)  # type: ignore
         else:
             block_size = block_size or DEFAULT_TRANSFER_BLOCK_SIZE
-            ordered = getattr(client, "supports_ordered_send", False)
-            # channels without ordered frame writes keep the historical serial
-            # path, which preserves the block order for overlapping targets
+            # only the concrete built-in socket client/channel pairs may be
+            # pipelined with ordered frame writes; adapters and subclasses
+            # whose ``send()`` still has the old signature keep the serial
+            # path, which preserves the write order for overlapping targets
+            ordered = (
+                type(client) in (SocketClient, UnixSocketClient)
+                and type(getattr(client, "channel", None)) is SocketChannel
+            )
             window = _transfer_window(block_size) if ordered else 1
 
             async def _send_block(one_block):
