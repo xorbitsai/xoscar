@@ -689,8 +689,6 @@ class IndigenActorContext(BaseActorContext):
         client = await self._wait_transfer(self._get_client(address), deadline, timeout)
 
         async def _send_file_block(one_block_data):
-            if deadline is not None and loop.time() >= deadline:
-                raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
             result = await self._wait_transfer(
                 self._call_with_client(
                     client, self._gen_copy_to_fileobjs_message(one_block_data)
@@ -704,8 +702,6 @@ class IndigenActorContext(BaseActorContext):
         current_file_size = 0
         for file_obj, remote_ref in zip(local_fileobjs, remote_fileobj_refs):
             while True:
-                if deadline is not None and loop.time() >= deadline:
-                    raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
                 file_data = await file_obj.read(block_size)  # type: ignore
                 if deadline is not None and loop.time() >= deadline:
                     # the read itself cannot be interrupted, but a slow read
@@ -719,7 +715,5 @@ class IndigenActorContext(BaseActorContext):
                     await _send_file_block(one_block_data)
                     one_block_data = []
                     current_file_size = 0
-        if deadline is not None and loop.time() >= deadline:
-            raise asyncio.TimeoutError(f"copy_to timed out after {timeout}s")
         if current_file_size > 0:
             await _send_file_block(one_block_data)

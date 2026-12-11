@@ -13,19 +13,24 @@
 # limitations under the License.
 
 import asyncio
+import logging
 
 import numpy as np
 import pytest
 
 from ...core import BufferRef
+from ...errors import ServerClosed
 from ..context import (
     DEFAULT_TRANSFER_BLOCK_SIZE,
     IndigenActorContext,
+    _buffer_itemsize,
     _has_duplicate_destinations,
     _iter_transfer_blocks,
     _resolve_transfer_timeout,
+    _warn_no_deadline,
 )
-from ..message import CopyToBuffersMessage, new_message_id
+from ..core import ActorCallerThreadLocal
+from ..message import CopyToBuffersMessage, DeserializeMessageFailed, new_message_id
 from ..pool import AbstractActorPool
 
 MB = 1024 * 1024
@@ -372,3 +377,148 @@ async def test_wait_transfer_propagates_step_failure():
         await IndigenActorContext._wait_transfer(
             ctx, failing_step(), loop.time() + 10, 10
         )
+
+
+def test_warn_no_deadline_only_once(monkeypatch, caplog):
+    import xoscar.backends.context as context_module
+
+    monkeypatch.setattr(context_module, "_no_deadline_warned", set())
+    with caplog.at_level(logging.WARNING):
+        _warn_no_deadline("TEST")
+        _warn_no_deadline("TEST")
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("not enforced" in message for message in messages) == 1
+
+
+def test_buffer_itemsize_fallbacks():
+    class _NoBuffer:
+        def __len__(self):
+            return 3
+
+    assert _buffer_itemsize(_NoBuffer()) == 1
+    assert _buffer_itemsize(b"") == 1
+    assert _buffer_itemsize(np.zeros((3, 2), dtype=np.float32)) == 8
+
+
+def test_iter_transfer_blocks_flush_when_no_room():
+    refs = [_FakeRef("addr", b"u1"), _FakeRef("addr", b"u2")]
+    blocks = _collect([b"x" * 7, np.zeros(4, dtype=np.float32)], refs, 8)
+    assert len(blocks) == 3
+    assert blocks[0][0][3] == 7
+    assert blocks[1][0][3] == 2
+    assert blocks[2][0][3] == 2
+
+
+async def test_run_transfer_deadline_before_next_item():
+    ctx = IndigenActorContext()
+
+    async def send(item):
+        pass
+
+    loop = asyncio.get_running_loop()
+    with pytest.raises(asyncio.TimeoutError):
+        await IndigenActorContext._run_transfer(ctx, send, [1], 1, loop.time() - 1, 1.0)
+
+
+async def test_copy_to_buffers_nixl_timeout_warns(monkeypatch, caplog):
+    import xoscar.backends.context as context_module
+
+    monkeypatch.setattr(context_module, "_no_deadline_warned", set())
+
+    class _DummyNixl:
+        async def copy_buffers(self, local, remote, callback):
+            return "nixl"
+
+    monkeypatch.setattr(context_module, "NixlClient", _DummyNixl)
+    ctx = IndigenActorContext()
+
+    async def fake_get_client(self, address):
+        return _DummyNixl()
+
+    monkeypatch.setattr(IndigenActorContext, "_get_client", fake_get_client)
+    with caplog.at_level(logging.WARNING):
+        result = await ctx.copy_to_buffers(
+            [b"x"], [_FakeRef("addr", b"uid")], timeout=1
+        )
+    assert result == "nixl"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("NIXL" in message for message in messages)
+
+
+async def test_copy_to_buffers_ucx_timeout_warns(monkeypatch, caplog):
+    import xoscar.backends.context as context_module
+
+    monkeypatch.setattr(context_module, "_no_deadline_warned", set())
+
+    class _DummyUcx:
+        pass
+
+    monkeypatch.setattr(context_module, "UCXClient", _DummyUcx)
+    ctx = IndigenActorContext()
+
+    async def fake_get_client(self, address):
+        return _DummyUcx()
+
+    async def fake_send_buffers(self, client, local, message):
+        return object()
+
+    monkeypatch.setattr(IndigenActorContext, "_get_client", fake_get_client)
+    monkeypatch.setattr(IndigenActorContext, "_call_send_buffers", fake_send_buffers)
+    monkeypatch.setattr(
+        IndigenActorContext,
+        "_process_result_message",
+        staticmethod(lambda message: None),
+    )
+    with caplog.at_level(logging.WARNING):
+        await ctx.copy_to_buffers([b"x"], [_FakeRef("addr", b"uid")], timeout=1)
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("UCX" in message for message in messages)
+
+
+async def test_call_with_client_connection_error():
+    from ..message import SendMessage
+
+    class _BadClient:
+        dest_address = "fake"
+        closed = False
+
+        async def send(self, message):
+            raise ConnectionError("boom")
+
+        async def close(self):
+            raise ConnectionError("close failed")
+
+    caller = ActorCallerThreadLocal()
+    client = _BadClient()
+    caller._client_to_message_futures[client] = {}
+    with pytest.raises(ServerClosed):
+        await caller.call_with_client(
+            client, SendMessage(new_message_id(), content=None)
+        )
+
+
+async def test_listen_deserialize_failure_sets_exception():
+    caller = ActorCallerThreadLocal()
+    message_id = new_message_id()
+    future = asyncio.get_running_loop().create_future()
+
+    class _DeserializeFailClient:
+        dest_address = "fake"
+        closed = False
+
+        async def recv(self):
+            self.closed = True
+            try:
+                raise ValueError("bad serialization")
+            except ValueError as exc:
+                error = DeserializeMessageFailed(message_id)
+                error.__cause__ = exc
+                raise error
+
+        async def close(self):
+            pass
+
+    client = _DeserializeFailClient()
+    caller._client_to_message_futures[client] = {message_id: future}
+    await caller._listen(client)
+    assert isinstance(future.exception(), ValueError)
