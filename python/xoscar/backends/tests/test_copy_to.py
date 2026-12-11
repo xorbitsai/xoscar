@@ -213,8 +213,13 @@ async def test_copy_to_buffers_sends_ordered_blocks(monkeypatch):
     ctx = IndigenActorContext()
     ordered_flags = []
 
+    class _OrderedClient:
+        supports_ordered_send = True
+        dest_address = "fake"
+        closed = False
+
     async def fake_get_client(self, address):
-        return object()
+        return _OrderedClient()
 
     async def fake_call_with_client(self, client, message, wait=True, ordered=False):
         ordered_flags.append(ordered)
@@ -236,6 +241,78 @@ async def test_copy_to_buffers_sends_ordered_blocks(monkeypatch):
     await ctx.copy_to_buffers([b"abcd"], [ref], block_size=2)
     # every block frame must be submitted in order, regardless of UIDs
     assert ordered_flags == [True, True]
+
+
+async def test_copy_to_buffers_serial_for_legacy_client(monkeypatch):
+    ctx = IndigenActorContext()
+    captured = {"ordered": [], "window": None}
+
+    class _LegacyClient:
+        # mimics a registered channel that only implements send(message)
+        supports_ordered_send = False
+        dest_address = "fake"
+        closed = False
+
+    async def fake_get_client(self, address):
+        return _LegacyClient()
+
+    async def fake_call_with_client(self, client, message, wait=True, ordered=False):
+        captured["ordered"].append(ordered)
+        return object()
+
+    async def fake_run_transfer(
+        self, send, items, window, deadline, timeout, max_bytes=None, size_of=None
+    ):
+        captured["window"] = window
+        for item in items:
+            await send(item)
+
+    monkeypatch.setattr(IndigenActorContext, "_get_client", fake_get_client)
+    monkeypatch.setattr(IndigenActorContext, "_call_with_client", fake_call_with_client)
+    monkeypatch.setattr(
+        IndigenActorContext, "_process_result_message", staticmethod(lambda msg: None)
+    )
+    monkeypatch.setattr(IndigenActorContext, "_run_transfer", fake_run_transfer)
+    ref = _FakeRef("addr", b"uid")
+    await ctx.copy_to_buffers([b"abcd"], [ref], block_size=2)
+    # legacy channels keep the serial path and never get the ordered keyword
+    assert captured["window"] == 1
+    assert captured["ordered"] == [False, False]
+
+
+async def test_call_with_client_legacy_send_signature():
+    class _LegacyChannel:
+        async def send(self, message):
+            self.sent.append(message)
+
+    class _LegacyClient:
+        dest_address = "fake"
+        closed = False
+        supports_ordered_send = False
+
+        def __init__(self):
+            self.channel = _LegacyChannel()
+            self.channel.sent = []
+
+        async def send(self, message):
+            # the old interface: no ``ordered`` keyword on the client either
+            await self.channel.send(message)
+
+    caller = ActorCallerThreadLocal()
+    client = _LegacyClient()
+    caller._client_to_message_futures[client] = {}
+    future = await caller.call_with_client(
+        client,
+        CopyToBuffersMessage(new_message_id(), content=[]),
+        wait=False,
+        ordered=True,
+    )
+    assert len(client.channel.sent) == 1
+    caller._client_to_message_futures[client].pop(
+        client.channel.sent[0].message_id, None
+    )
+    if not future.done():  # pragma: no cover
+        future.cancel()
 
 
 async def test_socket_channel_ordered_send_keeps_frame_order(monkeypatch):
@@ -583,30 +660,37 @@ def test_block_payload_bytes():
 
 async def test_run_transfer_respects_actual_byte_budget():
     ctx = IndigenActorContext()
-    active = 0
-    max_active = 0
+    release = asyncio.Event()
+    started = []
 
     async def send(item):
-        nonlocal active, max_active
-        active += 1
-        max_active = max(max_active, active)
-        await asyncio.sleep(0.01)
-        active -= 1
+        started.append(item)
+        await release.wait()
 
     block_mb = 8
     items = [{"size": block_mb * MB} for _ in range(12)]
-    await IndigenActorContext._run_transfer(
-        ctx,
-        send,
-        items,
-        16,
-        None,
-        None,
-        max_bytes=64 * MB,
-        size_of=lambda item: item["size"],
+    task = asyncio.create_task(
+        IndigenActorContext._run_transfer(
+            ctx,
+            send,
+            items,
+            16,
+            None,
+            None,
+            max_bytes=64 * MB,
+            size_of=lambda item: item["size"],
+        )
     )
-    # 8 MiB blocks: at most 8 blocks (64 MiB) may be in flight at once
-    assert max_active == 8
+    # while every sender is blocked, exactly the blocks that fit into the
+    # 64 MiB payload budget may be in flight (8 * 8 MiB)
+    for _ in range(200):
+        await asyncio.sleep(0.005)
+        if len(started) == 8:
+            break
+    assert len(started) == 8
+    release.set()
+    await task
+    assert len(started) == 12
 
 
 async def test_run_transfer_oversized_block_runs_alone():

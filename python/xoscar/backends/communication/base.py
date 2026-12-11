@@ -37,6 +37,10 @@ class Channel(ABC):
     __slots__ = "local_address", "dest_address", "compression"
 
     name: str | None = None
+    # channels that can write frames in submission order set this to True;
+    # ``copy_to`` then pipelines blocks and relies on it, otherwise it falls
+    # back to the serial path
+    supports_ordered_send: bool = False
 
     def __init__(
         self,
@@ -279,10 +283,16 @@ class Client(ABC):
         # skip parsing config by default
         return dict()
 
+    @property
+    def supports_ordered_send(self) -> bool:
+        """Whether the channel can write frames in ``send()`` call order."""
+        return getattr(self.channel, "supports_ordered_send", False)
+
     @implements(Channel.send)
     async def send(self, message, ordered: bool = False):
-        # keep the old single-argument call for third-party channels
-        if ordered:
+        # callers only pass ordered=True when the channel supports it; keep
+        # the old single-argument call otherwise for third-party channels
+        if ordered and self.supports_ordered_send:
             return await self.channel.send(message, ordered=True)
         return await self.channel.send(message)
 

@@ -176,8 +176,10 @@ class ActorCallerThreadLocal:
         with Timer() as timer:
             try:
                 try:
-                    # keep the old single-argument call for third-party clients
-                    if ordered:
+                    # legacy/custom clients and channels keep the old
+                    # single-argument call; only channels that advertise
+                    # ordered frame writes get the keyword
+                    if ordered and getattr(client, "supports_ordered_send", False):
                         await client.send(message, ordered=True)
                     else:
                         await client.send(message)

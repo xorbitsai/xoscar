@@ -680,6 +680,10 @@ class IndigenActorContext(BaseActorContext):
             self._process_result_message(result)  # type: ignore
         else:
             block_size = block_size or DEFAULT_TRANSFER_BLOCK_SIZE
+            ordered = getattr(client, "supports_ordered_send", False)
+            # channels without ordered frame writes keep the historical serial
+            # path, which preserves the block order for overlapping targets
+            window = _transfer_window(block_size) if ordered else 1
 
             async def _send_block(one_block):
                 # ordered=True keeps the frame write order equal to the block
@@ -689,14 +693,14 @@ class IndigenActorContext(BaseActorContext):
                 result = await self._call_with_client(
                     client,
                     self._gen_copy_to_buffers_message(one_block),
-                    ordered=True,
+                    ordered=ordered,
                 )
                 self._process_result_message(result)  # type: ignore
 
             await self._run_transfer(
                 _send_block,
                 _iter_transfer_blocks(local_buffers, remote_buffer_refs, block_size),
-                _transfer_window(block_size),
+                window,
                 deadline,
                 timeout,
                 max_bytes=(
