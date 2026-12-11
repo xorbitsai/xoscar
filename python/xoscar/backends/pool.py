@@ -673,8 +673,18 @@ class ActorPoolBase(AbstractActorPool, metaclass=ABCMeta):
             actor = message.actor_cls(*message.args, **message.kwargs)
             actor.uid = actor_id
             actor.address = address = self.external_address
+            # Register before ``__post_create__`` so that an actor that looks
+            # itself up (``self.ref()``) during post-create resolves to the
+            # local actor, but roll the registration back if post-create fails
+            # or the create call is cancelled.  A half-initialized actor that
+            # stays registered makes a later retry with the same uid fail with
+            # ``ActorAlreadyExist`` while the actor is not usable.
             self._actors[actor_id] = actor
-            await self._run_coro(message.message_id, actor.__post_create__())
+            try:
+                await self._run_coro(message.message_id, actor.__post_create__())
+            except BaseException:
+                self._actors.pop(actor_id, None)
+                raise
 
             proxies = self._router.get_proxies(address)
             result = ActorRef(address, actor_id, proxy_addresses=proxies)
@@ -970,9 +980,42 @@ class SubActorPoolBase(ActorPoolBase):
     @implements(AbstractActorPool.create_actor)
     async def create_actor(self, message: CreateActorMessage) -> ResultMessageType:
         result = await super().create_actor(message)
-        if not message.from_main:
-            await self.notify_main_pool_to_create(message)
+        if not message.from_main and isinstance(result, ResultMessage):
+            # Only register a successfully created actor on the main pool.
+            # Notifying for a failed create (e.g. the constructor raised) used
+            # to leave a phantom entry in the main pool's allocation registry.
+            try:
+                await self.notify_main_pool_to_create(message)
+            except BaseException:
+                # The actor exists locally but the main pool does not know about
+                # it. Remove it again so both registries stay consistent; the
+                # caller can retry with the same uid.
+                await self._rollback_created_actor(message)
+                raise
         return result
+
+    async def _rollback_created_actor(self, message: CreateActorMessage):
+        """Undo an actor whose creation could not be published to the main pool."""
+        actor = self._actors.get(message.actor_id)
+        if actor is None:  # pragma: no cover
+            return
+        try:
+            # Keep the actor registered while ``__pre_destroy__`` runs, like
+            # the normal destroy path does, so a destructor that looks itself
+            # up (``self.ref()``) still resolves.
+            await actor.__pre_destroy__()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to clean up actor %r after a failed main pool notification",
+                message.actor_id,
+            )
+        finally:
+            # The actor never became visible to callers, so it must be
+            # unregistered even when the clean up is cancelled or fails;
+            # otherwise a retry with the same uid would hit ActorAlreadyExist.
+            self._actors.pop(message.actor_id, None)
 
     @implements(AbstractActorPool.actor_ref)
     async def actor_ref(self, message: ActorRefMessage) -> ResultMessageType:
@@ -1097,47 +1140,58 @@ class MainActorPoolBase(ActorPoolBase):
             protocol=message.protocol,
         ) as processor:
             allocate_strategy = message.allocate_strategy
+            placeholder = (allocate_strategy, message)
             with self._allocation_lock:
                 # get allocated address according to corresponding strategy
                 address = allocate_strategy.get_allocated_address(
                     self._config, self._allocated_actors
                 )
                 # set placeholder to make sure this label is occupied
-                self._allocated_actors[address][None] = (allocate_strategy, message)
-            if address == self.external_address:
-                # creating actor on main actor pool
-                result = await super().create_actor(message)
-                if isinstance(result, ResultMessage):
-                    self._allocated_actors[self.external_address][result.result] = (
-                        allocate_strategy,
-                        message,
+                self._allocated_actors[address][None] = placeholder
+            try:
+                if address == self.external_address:
+                    # creating actor on main actor pool
+                    result = await super().create_actor(message)
+                    if isinstance(result, ResultMessage):
+                        self._allocated_actors[self.external_address][result.result] = (
+                            allocate_strategy,
+                            message,
+                        )
+                    processor.result = result
+                else:
+                    # creating actor on sub actor pool
+                    # rewrite allocate strategy to AddressSpecified
+                    new_allocate_strategy = AddressSpecified(address)
+                    new_create_actor_message = CreateActorMessage(
+                        message.message_id,
+                        message.actor_cls,
+                        message.actor_id,
+                        message.args,
+                        message.kwargs,
+                        allocate_strategy=new_allocate_strategy,
+                        from_main=True,
+                        protocol=message.protocol,
+                        message_trace=message.message_trace,
                     )
-                processor.result = result
-            else:
-                # creating actor on sub actor pool
-                # rewrite allocate strategy to AddressSpecified
-                new_allocate_strategy = AddressSpecified(address)
-                new_create_actor_message = CreateActorMessage(
-                    message.message_id,
-                    message.actor_cls,
-                    message.actor_id,
-                    message.args,
-                    message.kwargs,
-                    allocate_strategy=new_allocate_strategy,
-                    from_main=True,
-                    protocol=message.protocol,
-                    message_trace=message.message_trace,
-                )
-                result = await self.call(address, new_create_actor_message)
-                if isinstance(result, ResultMessage):
-                    self._allocated_actors[address][result.result] = (
-                        allocate_strategy,
-                        new_create_actor_message,
-                    )
-                processor.result = result
-
-            # revert placeholder
-            self._allocated_actors[address].pop(None, None)
+                    result = await self.call(address, new_create_actor_message)
+                    if isinstance(result, ResultMessage):
+                        self._allocated_actors[address][result.result] = (
+                            allocate_strategy,
+                            new_create_actor_message,
+                        )
+                    processor.result = result
+            finally:
+                # Revert the in-flight placeholder even when forwarding raises
+                # (connection error, cancellation, ...): otherwise an
+                # ``IdleLabel`` slot would stay occupied forever and the
+                # caller's ``CreateActorMessage`` would be retained.
+                with self._allocation_lock:
+                    address_slots = self._allocated_actors.get(address)
+                    if (
+                        address_slots is not None
+                        and address_slots.get(None) is placeholder
+                    ):
+                        address_slots.pop(None, None)
 
         return processor.result
 
@@ -1167,19 +1221,29 @@ class MainActorPoolBase(ActorPoolBase):
             result = await super().destroy_actor(message)
             if result.message_type == MessageType.error:
                 return result
-            del self._allocated_actors[self.external_address][real_actor_ref]
+            self._allocated_actors[self.external_address].pop(real_actor_ref, None)
             return ResultMessage(
                 message.message_id, real_actor_ref.uid, protocol=message.protocol
             )
-        # remove allocated actor ref
-        self._allocated_actors[real_actor_ref.address].pop(real_actor_ref, None)
         new_destroy_message = DestroyActorMessage(
             message.message_id,
             real_actor_ref,
             from_main=True,
             protocol=message.protocol,
         )
-        return await self.call(real_actor_ref.address, new_destroy_message)
+        result = await self.call(real_actor_ref.address, new_destroy_message)
+        if isinstance(result, ResultMessage) or (
+            isinstance(result, ErrorMessage)
+            and issubclass(result.error_type, ActorNotExist)
+        ):
+            # Only drop the allocation entry once the actor is gone: either
+            # the sub pool confirmed the destroy, or it reported that the
+            # actor does not exist any more (otherwise a stale entry would
+            # make ``has_actor`` true forever).
+            self._allocated_actors.get(real_actor_ref.address, {}).pop(
+                real_actor_ref, None
+            )
+        return result
 
     @implements(AbstractActorPool.send)
     async def send(self, message: SendMessage) -> ResultMessageType:
