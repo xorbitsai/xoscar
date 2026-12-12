@@ -28,6 +28,7 @@ from .._utils import Timer
 from ..errors import ServerClosed
 from ..profiling import get_profiling_data
 from .communication import ChannelType, Client, UCXClient
+from .communication.errors import ChannelClosed
 from .message import (
     DeserializeMessageFailed,
     ErrorMessage,
@@ -159,19 +160,30 @@ class ActorCallerThreadLocal:
                 # ignore all error if fail to close at last
                 pass
 
+    @staticmethod
+    def _discard_response_future(
+        message_futures: dict, message_id: bytes, wait_response: asyncio.Future
+    ) -> None:
+        # Only remove the registration created by this call. A late cleanup
+        # race must never remove a newer registration for the same message id.
+        if message_futures.get(message_id) is wait_response:
+            message_futures.pop(message_id, None)
+
     async def call_with_client(
         self,
         client: Client,
         message: _MessageBase,
         wait: bool = True,
         ordered: bool = False,
+        cleanup_on_cancel: bool = False,
     ) -> ResultMessage | ErrorMessage | asyncio.Future:
         message_futures = self._client_to_message_futures.get(client)
         if message_futures is None or client.closed:
             raise ServerClosed(f"Remote server {client.dest_address} closed")
         loop = asyncio.get_running_loop()
         wait_response = loop.create_future()
-        message_futures[message.message_id] = wait_response
+        message_id = message.message_id
+        message_futures[message_id] = wait_response
 
         with Timer() as timer:
             try:
@@ -183,23 +195,42 @@ class ActorCallerThreadLocal:
                         await client.send(message, ordered=True)
                     else:
                         await client.send(message)
-                except ConnectionError:
+                except (ConnectionError, ChannelClosed):
                     try:
                         await client.close()
-                    except ConnectionError:
+                    except (ConnectionError, ChannelClosed):
                         # close failed, ignore it
                         pass
                     raise ServerClosed(f"Remote server {client.dest_address} closed")
 
                 if not wait:
+                    if cleanup_on_cancel:
+                        # A caller-side deadline may cancel this future before
+                        # a response arrives (hung target); drop the
+                        # registration so it cannot leak until a response that
+                        # may never come.
+                        wait_response.add_done_callback(
+                            lambda _: self._discard_response_future(
+                                message_futures, message_id, wait_response
+                            )
+                        )
                     r = wait_response
                 else:
                     r = await wait_response
             except asyncio.CancelledError:
-                # The caller was cancelled before the response arrived. Remove
-                # the registered future so it cannot leak; a late response is
-                # ignored by the listener above.
-                message_futures.pop(message.message_id, None)
+                # The caller was cancelled before the response arrived.
+                # Remove the registered future so it cannot leak; a late
+                # response is ignored by the listener above.
+                self._discard_response_future(
+                    message_futures, message_id, wait_response
+                )
+                raise
+            except BaseException:
+                # Never leak the response future when sending or waiting
+                # fails for another reason (e.g. a transport error).
+                self._discard_response_future(
+                    message_futures, message_id, wait_response
+                )
                 raise
 
         self._profiling_data.collect_actor_call(message, timer.duration)
@@ -211,29 +242,50 @@ class ActorCallerThreadLocal:
         local_buffers: list,
         meta_message: _MessageBase,
         wait: bool = True,
+        cleanup_on_cancel: bool = False,
     ) -> ResultMessage | ErrorMessage | asyncio.Future:
         message_futures = self._client_to_message_futures.get(client)
         if message_futures is None or client.closed:
             raise ServerClosed(f"Remote server {client.dest_address} closed")
         loop = asyncio.get_running_loop()
         wait_response = loop.create_future()
-        message_futures[meta_message.message_id] = wait_response
+        message_id = meta_message.message_id
+        message_futures[message_id] = wait_response
 
         with Timer() as timer:
             try:
-                await client.send_buffers(local_buffers, meta_message)
-            except ConnectionError:  # pragma: no cover
                 try:
-                    await client.close()
-                except ConnectionError:
-                    # close failed, ignore it
-                    pass
-                raise ServerClosed(f"Remote server {client.dest_address} closed")
+                    await client.send_buffers(local_buffers, meta_message)
+                except (ConnectionError, ChannelClosed):  # pragma: no cover
+                    try:
+                        await client.close()
+                    except (ConnectionError, ChannelClosed):
+                        # close failed, ignore it
+                        pass
+                    raise ServerClosed(f"Remote server {client.dest_address} closed")
 
-            if not wait:  # pragma: no cover
-                r = wait_response
-            else:
-                r = await wait_response
+                if not wait:  # pragma: no cover
+                    if cleanup_on_cancel:
+                        wait_response.add_done_callback(
+                            lambda _: self._discard_response_future(
+                                message_futures, message_id, wait_response
+                            )
+                        )
+                    r = wait_response
+                else:
+                    r = await wait_response
+            except asyncio.CancelledError:
+                self._discard_response_future(
+                    message_futures, message_id, wait_response
+                )
+                raise
+            except BaseException:
+                # Never leak the response future when sending or waiting
+                # fails for another reason (e.g. a transport error).
+                self._discard_response_future(
+                    message_futures, message_id, wait_response
+                )
+                raise
 
         self._profiling_data.collect_actor_call(meta_message, timer.duration)
         return r
@@ -245,6 +297,7 @@ class ActorCallerThreadLocal:
         message: _MessageBase,
         wait: bool = True,
         proxy_addresses: list[str] | None = None,
+        cleanup_on_cancel: bool = False,
     ) -> ResultMessage | ErrorMessage | asyncio.Future:
         client = await self.get_client(
             router, dest_address, proxy_addresses=proxy_addresses
@@ -258,7 +311,9 @@ class ActorCallerThreadLocal:
             message = ForwardMessage(
                 message_id=message.message_id, address=dest_address, raw_message=message
             )
-        return await self.call_with_client(client, message, wait)
+        return await self.call_with_client(
+            client, message, wait, cleanup_on_cancel=cleanup_on_cancel
+        )
 
     async def stop(self):
         try:
