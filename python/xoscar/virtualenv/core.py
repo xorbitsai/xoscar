@@ -367,13 +367,13 @@ def filter_requirements(requirements: list[str], **variables) -> list[str]:
                 continue
 
             try:
-                req = Requirement(f"{req_part}; {marker_part}")
+                req = Requirement(f"{req_part} ; {marker_part}")
                 try:
                     marker_ok = req.marker is None or req.marker.evaluate(env)
                 except Exception:
                     marker_ok = None
                 if marker_ok:
-                    result.append(f"{req.name}{req.specifier}")
+                    result.append(str(Requirement(req_part)))
                     continue
                 if marker_ok is None and is_custom_marker(marker_part):
                     if eval_custom_marker(marker_part, env):
