@@ -138,11 +138,11 @@ async def test_failed_create_on_sub_pool_is_not_registered_on_main():
 
 
 @pytest.mark.asyncio
-async def test_idle_label_slot_released_when_forwarding_fails(monkeypatch):
-    """A failed cross-pool create must release its ``IdleLabel`` slot.
+async def test_idle_label_slot_released_on_known_create_failure(monkeypatch):
+    """A create that failed with a returned error must release its slot.
 
     The in-flight placeholder used to be removed only on the success path, so
-    a connection error while forwarding leaked the allocation slot and every
+    a confirmed failure while forwarding leaked the allocation slot and every
     later create raised ``NoIdleSlot``.
     """
     pool = await _new_pool(n_process=1, labels=[None, "label"])
@@ -151,7 +151,14 @@ async def test_idle_label_slot_released_when_forwarding_fails(monkeypatch):
         strategy = IdleLabel("label", "slot")
 
         async def _fail_call(self, dest_address, message):
-            raise ConnectionError("simulated forwarding failure")
+            return ErrorMessage(
+                message.message_id,
+                dest_address,
+                -1,
+                ConnectionError,
+                ConnectionError("simulated forwarding failure"),
+                None,
+            )
 
         monkeypatch.setattr(MainActorPool, "call", _fail_call)
         try:
@@ -254,10 +261,17 @@ async def test_sub_pool_rolls_back_when_notification_fails(monkeypatch):
     _RollbackActor.pool_ref = pool
     _RollbackActor.registered_during_cleanup = None
 
-    async def _fail_notify(self, message):
-        raise ConnectionError("simulated main pool notification failure")
+    async def _reject_notify(self, message):
+        return ErrorMessage(
+            new_message_id(),
+            "dummy://main",
+            -1,
+            ConnectionError,
+            ConnectionError("simulated main pool notification failure"),
+            None,
+        )
 
-    monkeypatch.setattr(SubActorPool, "notify_main_pool_to_create", _fail_notify)
+    monkeypatch.setattr(SubActorPool, "notify_main_pool_to_create", _reject_notify)
     message = CreateActorMessage(
         new_message_id(),
         _RollbackActor,
@@ -397,10 +411,17 @@ async def test_rollback_created_actor_survives_pre_destroy_failure(monkeypatch):
     """A failing ``__pre_destroy__`` must not prevent the registry rollback."""
     pool = _make_unit_sub_pool()
 
-    async def _fail_notify(self, message):
-        raise ConnectionError("simulated main pool notification failure")
+    async def _reject_notify(self, message):
+        return ErrorMessage(
+            new_message_id(),
+            "dummy://main",
+            -1,
+            ConnectionError,
+            ConnectionError("simulated main pool notification failure"),
+            None,
+        )
 
-    monkeypatch.setattr(SubActorPool, "notify_main_pool_to_create", _fail_notify)
+    monkeypatch.setattr(SubActorPool, "notify_main_pool_to_create", _reject_notify)
     message = CreateActorMessage(
         new_message_id(),
         _FailPreDestroyActor,
@@ -430,10 +451,17 @@ async def test_rollback_created_actor_propagates_cancellation(monkeypatch):
     """Cancellation during the rollback clean up is propagated, not swallowed."""
     pool = _make_unit_sub_pool()
 
-    async def _fail_notify(self, message):
-        raise ConnectionError("simulated main pool notification failure")
+    async def _reject_notify(self, message):
+        return ErrorMessage(
+            new_message_id(),
+            "dummy://main",
+            -1,
+            ConnectionError,
+            ConnectionError("simulated main pool notification failure"),
+            None,
+        )
 
-    monkeypatch.setattr(SubActorPool, "notify_main_pool_to_create", _fail_notify)
+    monkeypatch.setattr(SubActorPool, "notify_main_pool_to_create", _reject_notify)
     message = CreateActorMessage(
         new_message_id(),
         _CancelPreDestroyActor,
@@ -530,3 +558,188 @@ async def test_concurrent_creates_keep_allocation_consistent():
                 await has_actor(create_actor_ref(pool.external_address, f"main-{i}"))
                 is False
             )
+
+
+class _SlowPostCreateActor(Actor):
+    __test__ = False
+
+    started: asyncio.Event
+    release: asyncio.Event
+
+    async def __post_create__(self):
+        _SlowPostCreateActor.started.set()
+        await _SlowPostCreateActor.release.wait()
+        raise RuntimeError("late post create failure")
+
+
+@pytest.mark.asyncio
+async def test_late_post_create_failure_keeps_replacement():
+    """An old post-create hook must not unregister a newer actor with the same uid."""
+    pool = await _new_pool(n_process=1)
+    async with pool:
+        address = pool.external_address
+        _SlowPostCreateActor.started = asyncio.Event()
+        _SlowPostCreateActor.release = asyncio.Event()
+
+        create_task = asyncio.create_task(
+            create_actor(
+                _SlowPostCreateActor,
+                address=address,
+                uid="reused",
+                allocate_strategy=MainPool(),
+            )
+        )
+        await asyncio.wait_for(_SlowPostCreateActor.started.wait(), 10)
+
+        # destroy the half-created actor and reuse its uid
+        old_ref = create_actor_ref(address, "reused")
+        await destroy_actor(old_ref)
+        replacement = await create_actor(
+            _TestActor,
+            address=address,
+            uid="reused",
+            allocate_strategy=MainPool(),
+        )
+        assert await replacement.add(1) == 1
+
+        # the old post-create hook now fails; the replacement must stay intact
+        _SlowPostCreateActor.release.set()
+        with pytest.raises(RuntimeError, match="late post create failure"):
+            await create_task
+        assert await has_actor(old_ref) is True
+        assert await replacement.add(1) == 2
+
+
+@pytest.mark.asyncio
+async def test_late_destroy_reply_keeps_replacement(monkeypatch):
+    """A late destroy reply must not drop the allocation of a recreated actor."""
+    pool = await _new_pool(n_process=1)
+    async with pool:
+        address = pool.external_address
+        await create_actor(
+            _TestActor,
+            address=address,
+            uid="late-destroy",
+            allocate_strategy=ProcessIndex(1),
+        )
+        main_ref = create_actor_ref(address, "late-destroy")
+
+        original_call = MainActorPool.call
+        destroyed = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _hold_destroy_reply(self, dest_address, message):
+            result = await original_call(self, dest_address, message)
+            if isinstance(message, DestroyActorMessage) and message.from_main:
+                destroyed.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(MainActorPool, "call", _hold_destroy_reply)
+        try:
+            destroy_task = asyncio.create_task(destroy_actor(main_ref))
+            await asyncio.wait_for(destroyed.wait(), 10)
+
+            # the sub pool has destroyed the old actor; recreate the same uid
+            replacement = await create_actor(
+                _TestActor,
+                address=address,
+                uid="late-destroy",
+                allocate_strategy=ProcessIndex(1),
+            )
+            assert await replacement.add(1) == 1
+            assert await has_actor(main_ref) is True
+
+            # release the old reply: it must not remove the new allocation
+            release.set()
+            await destroy_task
+            assert await has_actor(main_ref) is True
+            assert await replacement.add(1) == 2
+        finally:
+            release.set()
+            monkeypatch.undo()
+
+        await destroy_actor(main_ref)
+        assert await has_actor(main_ref) is False
+
+
+@pytest.mark.asyncio
+async def test_idle_label_reservation_kept_on_unknown_create_outcome(monkeypatch):
+    """An ambiguous create outcome must keep the ``IdleLabel`` reservation.
+
+    If the reply is lost, the sub pool may have created the actor; releasing the
+    reservation would let a second create use the same label/slot while the
+    first actor is still alive.
+    """
+    pool = await _new_pool(n_process=1, labels=[None, "label"])
+    async with pool:
+        address = pool.external_address
+        sub_address = pool._config.get_external_addresses()[1]
+        original_call = MainActorPool.call
+
+        async def _lose_create_reply(self, dest_address, message):
+            result = await original_call(self, dest_address, message)
+            if isinstance(message, CreateActorMessage) and message.from_main:
+                raise ConnectionError("simulated lost create reply")
+            return result
+
+        monkeypatch.setattr(MainActorPool, "call", _lose_create_reply)
+        try:
+            with pytest.raises(ConnectionError, match="simulated lost create reply"):
+                await create_actor(
+                    _TestActor,
+                    address=address,
+                    uid="lost-1",
+                    allocate_strategy=IdleLabel("label", "slot"),
+                )
+        finally:
+            monkeypatch.undo()
+
+        # the actor was really created on the sub pool
+        sub_ref = create_actor_ref(sub_address, "lost-1")
+        assert await sub_ref.add(1) == 1
+
+        # the reservation stays: the same slot must not be handed out again
+        with pytest.raises(NoIdleSlot):
+            await create_actor(
+                _TestActor,
+                address=address,
+                uid="lost-2",
+                allocate_strategy=IdleLabel("label", "slot"),
+            )
+
+        # clean up the actor and the test-only reservation
+        await destroy_actor(sub_ref)
+        pool._allocated_actors[sub_address].pop(None, None)
+
+
+@pytest.mark.asyncio
+async def test_sub_pool_keeps_actor_when_notification_outcome_unknown(monkeypatch):
+    """An ambiguous notification failure must not destroy the local actor."""
+    pool = _make_unit_sub_pool()
+    _RollbackActor.destroyed = False
+    _RollbackActor.pool_ref = pool
+    _RollbackActor.registered_during_cleanup = None
+
+    async def _fail_notify(self, message):
+        raise ConnectionError("simulated notification transport failure")
+
+    monkeypatch.setattr(SubActorPool, "notify_main_pool_to_create", _fail_notify)
+    message = CreateActorMessage(
+        new_message_id(),
+        _RollbackActor,
+        b"ambiguous-unit",
+        (),
+        {},
+        allocate_strategy=AddressSpecified("dummy://sub"),
+        from_main=False,
+    )
+    with pytest.raises(
+        ConnectionError, match="simulated notification transport failure"
+    ):
+        await pool.create_actor(message)
+
+    # main may already have registered the actor; keep the local instance
+    assert b"ambiguous-unit" in pool._actors
+    assert _RollbackActor.destroyed is False
+    pool._actors.clear()

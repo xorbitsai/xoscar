@@ -683,7 +683,12 @@ class ActorPoolBase(AbstractActorPool, metaclass=ABCMeta):
             try:
                 await self._run_coro(message.message_id, actor.__post_create__())
             except BaseException:
-                self._actors.pop(actor_id, None)
+                # Only remove the instance created by this request: while
+                # ``__post_create__`` was awaiting, the actor may have been
+                # destroyed and its uid reused by a new actor, which must stay
+                # registered.
+                if self._actors.get(actor_id) is actor:
+                    self._actors.pop(actor_id, None)
                 raise
 
             proxies = self._router.get_proxies(address)
@@ -975,7 +980,7 @@ class SubActorPoolBase(ActorPoolBase):
             ControlMessageType.add_sub_pool_actor,
             (self.external_address, message.allocate_strategy, message),
         )
-        await self.call(self._main_address, reg_message)
+        return await self.call(self._main_address, reg_message)
 
     @implements(AbstractActorPool.create_actor)
     async def create_actor(self, message: CreateActorMessage) -> ResultMessageType:
@@ -985,13 +990,19 @@ class SubActorPoolBase(ActorPoolBase):
             # Notifying for a failed create (e.g. the constructor raised) used
             # to leave a phantom entry in the main pool's allocation registry.
             try:
-                await self.notify_main_pool_to_create(message)
+                notify_result = await self.notify_main_pool_to_create(message)
             except BaseException:
-                # The actor exists locally but the main pool does not know about
-                # it. Remove it again so both registries stay consistent; the
-                # caller can retry with the same uid.
-                await self._rollback_created_actor(message)
+                # The notification RPC failed, so whether main applied the
+                # registration is unknown. Keep the local actor: rolling it back
+                # could destroy an actor that main already points to. Handling
+                # the ambiguous outcome requires reconciliation, which is out
+                # of scope for this change.
                 raise
+            if isinstance(notify_result, ErrorMessage):
+                # main explicitly rejected the registration: undo the local
+                # actor so a retry with the same uid is possible.
+                await self._rollback_created_actor(message)
+                raise notify_result.error
         return result
 
     async def _rollback_created_actor(self, message: CreateActorMessage):
@@ -1181,17 +1192,21 @@ class MainActorPoolBase(ActorPoolBase):
                         )
                     processor.result = result
             finally:
-                # Revert the in-flight placeholder even when forwarding raises
-                # (connection error, cancellation, ...): otherwise an
-                # ``IdleLabel`` slot would stay occupied forever and the
-                # caller's ``CreateActorMessage`` would be retained.
-                with self._allocation_lock:
-                    address_slots = self._allocated_actors.get(address)
-                    if (
-                        address_slots is not None
-                        and address_slots.get(None) is placeholder
-                    ):
-                        address_slots.pop(None, None)
+                # Revert the placeholder only when the outcome is known (success
+                # or a returned error). On a transport failure or cancellation
+                # the sub pool may have created the actor even though the reply
+                # was lost; releasing the reservation in that case could hand
+                # the same ``IdleLabel`` slot to a second create while the first
+                # actor is still alive. Reconciling that ambiguous outcome needs
+                # a protocol this change does not add.
+                if processor.result is not None:
+                    with self._allocation_lock:
+                        address_slots = self._allocated_actors.get(address)
+                        if (
+                            address_slots is not None
+                            and address_slots.get(None) is placeholder
+                        ):
+                            address_slots.pop(None, None)
 
         return processor.result
 
@@ -1218,13 +1233,21 @@ class MainActorPoolBase(ActorPoolBase):
             return result
         real_actor_ref = result.result
         if real_actor_ref.address == self.external_address:
+            address_slots = self._allocated_actors.get(self.external_address, {})
+            allocation = address_slots.get(real_actor_ref)
             result = await super().destroy_actor(message)
             if result.message_type == MessageType.error:
                 return result
-            self._allocated_actors[self.external_address].pop(real_actor_ref, None)
+            # The uid may have been reused while the destroy was awaiting; only
+            # drop the entry that belonged to this destroy.
+            slots = self._allocated_actors.get(self.external_address)
+            if slots is not None and slots.get(real_actor_ref) is allocation:
+                slots.pop(real_actor_ref, None)
             return ResultMessage(
                 message.message_id, real_actor_ref.uid, protocol=message.protocol
             )
+        address_slots = self._allocated_actors.get(real_actor_ref.address, {})
+        allocation = address_slots.get(real_actor_ref)
         new_destroy_message = DestroyActorMessage(
             message.message_id,
             real_actor_ref,
@@ -1239,10 +1262,11 @@ class MainActorPoolBase(ActorPoolBase):
             # Only drop the allocation entry once the actor is gone: either
             # the sub pool confirmed the destroy, or it reported that the
             # actor does not exist any more (otherwise a stale entry would
-            # make ``has_actor`` true forever).
-            self._allocated_actors.get(real_actor_ref.address, {}).pop(
-                real_actor_ref, None
-            )
+            # make ``has_actor`` true forever). A late reply must not drop a
+            # newer allocation for the same uid: compare the captured entry.
+            slots = self._allocated_actors.get(real_actor_ref.address)
+            if slots is not None and slots.get(real_actor_ref) is allocation:
+                slots.pop(real_actor_ref, None)
         return result
 
     @implements(AbstractActorPool.send)
