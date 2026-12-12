@@ -41,6 +41,10 @@ from .batch import extensible
 from .core import ActorRef, no_lock
 from .debug import set_debug_options, get_debug_options, DebugOptions
 from .errors import (
+    ActorError,
+    ActorUnavailableError,
+    ActorDiedError,
+    ActorTimeoutError,
     ActorNotExist,
     ActorAlreadyExist,
     ServerClosed,

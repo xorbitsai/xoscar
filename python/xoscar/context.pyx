@@ -133,6 +133,7 @@ cdef class BaseActorContext:
         object message,
         bint wait_response=True,
         object profiling_context=None,
+        object timeout=None,
     ):
         """
         Send a message to given actor by its reference
@@ -147,6 +148,9 @@ cdef class BaseActorContext:
             Whether to wait for responses from the actor.
         profiling_context: ProfilingContext
             The profiling context.
+        timeout: float | None
+            Caller-side deadline in seconds for waiting for the response.
+            ``None`` means waiting forever.
 
         Returns
         -------
@@ -323,14 +327,24 @@ cdef class ClientActorContext(BaseActorContext):
         ActorRef actor_ref,
         object message,
         bint wait_response=True,
-        object profiling_context=None
+        object profiling_context=None,
+        object timeout=None,
     ):
         context = self._get_backend_context(actor_ref.address)
+        if timeout is None:
+            # keep the old call signature for out-of-tree backend contexts
+            return context.send(
+                actor_ref,
+                message,
+                wait_response=wait_response,
+                profiling_context=profiling_context,
+            )
         return context.send(
             actor_ref,
             message,
             wait_response=wait_response,
             profiling_context=profiling_context,
+            timeout=timeout,
         )
 
     def wait_actor_pool_recovered(self, str address, str main_address = None):
