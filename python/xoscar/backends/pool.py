@@ -719,7 +719,11 @@ class ActorPoolBase(AbstractActorPool, metaclass=ABCMeta):
             except KeyError:
                 raise ActorNotExist(f"Actor {actor_id} does not exist")
             await self._run_coro(message.message_id, actor.__pre_destroy__())
-            del self._actors[actor_id]
+            # Only unregister the instance this destroy started with: the uid
+            # may have been reused by a replacement while ``__pre_destroy__``
+            # was awaiting.
+            if self._actors.get(actor_id) is actor:
+                del self._actors[actor_id]
 
             processor.result = ResultMessage(
                 message.message_id, actor_id, protocol=message.protocol
@@ -999,6 +1003,12 @@ class SubActorPoolBase(ActorPoolBase):
                 # of scope for this change.
                 raise
             if isinstance(notify_result, ErrorMessage):
+                if issubclass(notify_result.error_type, SendMessageFailed):
+                    # The success reply could not be sent and ``_send_channel``
+                    # produced this fallback error. The main pool may already
+                    # have applied the registration, so this outcome is
+                    # ambiguous; keep the local actor.
+                    raise notify_result.error
                 # main explicitly rejected the registration: undo the local
                 # actor so a retry with the same uid is possible.
                 await self._rollback_created_actor(message)
@@ -1026,7 +1036,9 @@ class SubActorPoolBase(ActorPoolBase):
             # The actor never became visible to callers, so it must be
             # unregistered even when the clean up is cancelled or fails;
             # otherwise a retry with the same uid would hit ActorAlreadyExist.
-            self._actors.pop(message.actor_id, None)
+            # Guard by identity in case the uid was reused in the meantime.
+            if self._actors.get(message.actor_id) is actor:
+                self._actors.pop(message.actor_id, None)
 
     @implements(AbstractActorPool.actor_ref)
     async def actor_ref(self, message: ActorRefMessage) -> ResultMessageType:

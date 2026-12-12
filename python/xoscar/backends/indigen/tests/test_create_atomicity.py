@@ -28,7 +28,7 @@ from .... import (
     destroy_actor,
     has_actor,
 )
-from ....errors import ActorNotExist, NoIdleSlot
+from ....errors import ActorNotExist, NoIdleSlot, SendMessageFailed
 from ....utils import get_next_port
 from ...allocate_strategy import AddressSpecified, IdleLabel, MainPool, ProcessIndex
 from ...message import (
@@ -741,5 +741,107 @@ async def test_sub_pool_keeps_actor_when_notification_outcome_unknown(monkeypatc
 
     # main may already have registered the actor; keep the local instance
     assert b"ambiguous-unit" in pool._actors
+    assert _RollbackActor.destroyed is False
+    pool._actors.clear()
+
+
+class _SlowDestroyActor(Actor):
+    __test__ = False
+
+    post_started: asyncio.Event
+    post_release: asyncio.Event
+    destroy_started: asyncio.Event
+    destroy_release: asyncio.Event
+
+    async def __post_create__(self):
+        type(self).post_started.set()
+        await type(self).post_release.wait()
+        raise RuntimeError("late post create failure")
+
+    async def __pre_destroy__(self):
+        type(self).destroy_started.set()
+        await type(self).destroy_release.wait()
+
+
+@pytest.mark.asyncio
+async def test_late_destroy_does_not_remove_replacement():
+    """A destroy parked in pre-destroy must not delete a replacement actor."""
+    pool = await _new_pool(n_process=1)
+    async with pool:
+        address = pool.external_address
+        uid = "reverse-order"
+        _SlowDestroyActor.post_started = asyncio.Event()
+        _SlowDestroyActor.post_release = asyncio.Event()
+        _SlowDestroyActor.destroy_started = asyncio.Event()
+        _SlowDestroyActor.destroy_release = asyncio.Event()
+
+        create_task = asyncio.create_task(
+            create_actor(
+                _SlowDestroyActor,
+                address=address,
+                uid=uid,
+                allocate_strategy=MainPool(),
+            )
+        )
+        await asyncio.wait_for(_SlowDestroyActor.post_started.wait(), 10)
+        old_ref = create_actor_ref(address, uid)
+        destroy_task = asyncio.create_task(destroy_actor(old_ref))
+        await asyncio.wait_for(_SlowDestroyActor.destroy_started.wait(), 10)
+
+        # The old post-create fails while destroy is parked in pre-destroy;
+        # the rollback frees the uid and a replacement is created.
+        _SlowDestroyActor.post_release.set()
+        with pytest.raises(RuntimeError, match="late post create failure"):
+            await create_task
+        replacement = await create_actor(
+            _TestActor,
+            address=address,
+            uid=uid,
+            allocate_strategy=MainPool(),
+        )
+        assert await replacement.add(1) == 1
+
+        # The old destroy resumes; it must not delete the replacement.
+        _SlowDestroyActor.destroy_release.set()
+        await destroy_task
+        assert await has_actor(old_ref) is True
+        assert await replacement.add(1) == 2
+
+
+@pytest.mark.asyncio
+async def test_sub_pool_keeps_actor_when_reply_send_failed(monkeypatch):
+    """``SendMessageFailed`` is an ambiguous outcome: keep the local actor."""
+    pool = _make_unit_sub_pool()
+    _RollbackActor.destroyed = False
+    _RollbackActor.pool_ref = pool
+    _RollbackActor.registered_during_cleanup = None
+
+    async def _fallback_notify(self, message):
+        # this is the fallback ErrorMessage produced by ``_send_channel`` when
+        # sending the successful registration reply failed
+        return ErrorMessage(
+            new_message_id(),
+            "dummy://main",
+            -1,
+            SendMessageFailed,
+            SendMessageFailed("Error when sending message"),
+            None,
+        )
+
+    monkeypatch.setattr(SubActorPool, "notify_main_pool_to_create", _fallback_notify)
+    message = CreateActorMessage(
+        new_message_id(),
+        _RollbackActor,
+        b"fallback-unit",
+        (),
+        {},
+        allocate_strategy=AddressSpecified("dummy://sub"),
+        from_main=False,
+    )
+    with pytest.raises(SendMessageFailed):
+        await pool.create_actor(message)
+
+    # main may already have applied the registration; keep the local actor
+    assert b"fallback-unit" in pool._actors
     assert _RollbackActor.destroyed is False
     pool._actors.clear()
