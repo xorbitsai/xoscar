@@ -106,14 +106,25 @@ class ActorCallerThreadLocal:
                             f"Remote server {client.dest_address} closed: {e}"
                         ) from None
                     future = self._client_to_message_futures[client].pop(
-                        message.message_id
+                        message.message_id, None
                     )
-                    if not future.done():
+                    if future is None:
+                        # Response for a call that was cancelled/timed out (its
+                        # future was removed); ignore it instead of treating it
+                        # as a protocol error and failing the other calls.
+                        logger.debug(
+                            "Ignore response for unknown message id %s from %s",
+                            message.message_id.hex(),
+                            client.dest_address,
+                        )
+                    elif not future.done():
                         future.set_result(message)
                 except DeserializeMessageFailed as e:
                     message_id = e.message_id
-                    future = self._client_to_message_futures[client].pop(message_id)
-                    if not future.done():
+                    future = self._client_to_message_futures[client].pop(
+                        message_id, None
+                    )
+                    if future is not None and not future.done():
                         future.set_exception(e.__cause__)  # type: ignore
                 except Exception as e:  # noqa: E722  # pylint: disable=bare-except
                     message_futures = self._client_to_message_futures[client]
@@ -149,7 +160,11 @@ class ActorCallerThreadLocal:
                 pass
 
     async def call_with_client(
-        self, client: Client, message: _MessageBase, wait: bool = True
+        self,
+        client: Client,
+        message: _MessageBase,
+        wait: bool = True,
+        ordered: bool = False,
     ) -> ResultMessage | ErrorMessage | asyncio.Future:
         message_futures = self._client_to_message_futures.get(client)
         if message_futures is None or client.closed:
@@ -160,19 +175,32 @@ class ActorCallerThreadLocal:
 
         with Timer() as timer:
             try:
-                await client.send(message)
-            except ConnectionError:
                 try:
-                    await client.close()
+                    # copy_to only sets ordered=True for the built-in socket
+                    # clients, where the channel accepts the keyword; every
+                    # other client keeps the old single-argument call
+                    if ordered:
+                        await client.send(message, ordered=True)
+                    else:
+                        await client.send(message)
                 except ConnectionError:
-                    # close failed, ignore it
-                    pass
-                raise ServerClosed(f"Remote server {client.dest_address} closed")
+                    try:
+                        await client.close()
+                    except ConnectionError:
+                        # close failed, ignore it
+                        pass
+                    raise ServerClosed(f"Remote server {client.dest_address} closed")
 
-            if not wait:
-                r = wait_response
-            else:
-                r = await wait_response
+                if not wait:
+                    r = wait_response
+                else:
+                    r = await wait_response
+            except asyncio.CancelledError:
+                # The caller was cancelled before the response arrived. Remove
+                # the registered future so it cannot leak; a late response is
+                # ignored by the listener above.
+                message_futures.pop(message.message_id, None)
+                raise
 
         self._profiling_data.collect_actor_call(message, timer.duration)
         return r

@@ -257,6 +257,7 @@ async def copy_to(
     local_buffers_or_fileobjs: list,
     remote_refs: List[Union[BufferRef, FileObjectRef]],
     block_size: Optional[int] = None,
+    timeout: Optional[float] = None,
 ):
     """
     Copy data from local buffers to remote buffers or copy local file objects to remote file objects.
@@ -269,9 +270,34 @@ async def copy_to(
         Remote buffer refs or file object refs.
     block_size
         Transfer block size when non-ucx
+    timeout
+        Overall deadline of the transfer in seconds (it includes the client
+        connection setup). ``None`` falls back to the
+        ``XOSCAR_TRANSFER_TIMEOUT`` environment variable; a non-positive value
+        disables the deadline. The destination buffers are only guaranteed to
+        be complete after this coroutine returns successfully. Buffer blocks
+        are written concurrently, so a failed or timed-out transfer may leave
+        a partially written destination; file objects are append-written
+        serially and a failed file transfer must not be retried blindly.
+        ``asyncio.TimeoutError`` is raised when the deadline is exceeded
+        (note that this is not the builtin ``TimeoutError`` on Python 3.10).
+        The deadline is currently not enforced for UCX and NIXL channels, and
+        a single blocking file read cannot be preempted (the deadline is
+        checked between blocks).
+
+    Notes
+    -----
+    The bounded window can be tuned with the ``XOSCAR_TRANSFER_WINDOW``
+    (number of blocks in flight, default 16) and
+    ``XOSCAR_TRANSFER_MAX_INFLIGHT_BYTES`` (default 64 MiB) environment
+    variables; both are read when xoscar is imported. The peak memory of a
+    transfer is roughly twice ``window * block_size`` (pending blocks plus
+    frames already buffered by the socket before ``drain()``).
     """
     ctx = get_context()
-    return await ctx.copy_to(local_buffers_or_fileobjs, remote_refs, block_size)
+    return await ctx.copy_to(
+        local_buffers_or_fileobjs, remote_refs, block_size, timeout
+    )
 
 
 async def wait_actor_pool_recovered(address: str, main_pool_address: str | None = None):

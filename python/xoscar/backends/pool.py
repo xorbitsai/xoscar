@@ -552,7 +552,20 @@ class AbstractActorPool(ABC):
     async def handle_copy_to_buffers_message(self, message) -> ResultMessage:
         for addr, uid, start, _len, data in message.content:
             buffer = BufferRef.get_buffer(BufferRef(addr, uid))
-            buffer[start : start + _len] = data
+            if isinstance(data, (bytes, bytearray)):
+                # numpy>=2 does not accept a ``bytes`` value for a uint8 slice
+                # (``arr[a:b] = b"..."`` raises ValueError); memoryview works
+                # for numpy/mmap/bytearray targets.
+                data = memoryview(data)
+            try:
+                buffer[start : start + _len] = data
+            except TypeError as ex:
+                # incompatible buffer/source *types* get a clear error; size
+                # mismatches still surface as the original ValueError
+                raise TypeError(
+                    f"copy_to cannot write {type(data).__name__} into "
+                    f"{type(buffer).__name__} buffer"
+                ) from ex
         return ResultMessage(message_id=message.message_id, result=True)
 
     async def handle_copy_to_fileobjs_message(self, message) -> ResultMessage:
