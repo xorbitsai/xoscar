@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -845,3 +846,73 @@ async def test_sub_pool_keeps_actor_when_reply_send_failed(monkeypatch):
     assert b"fallback-unit" in pool._actors
     assert _RollbackActor.destroyed is False
     pool._actors.clear()
+
+
+class _FileGatedActor(Actor):
+    __test__ = False
+
+    def __init__(self, gate_dir):
+        self.gate_dir = gate_dir
+
+    async def __post_create__(self):
+        (Path(self.gate_dir) / "post_started").write_text("")
+        while not (Path(self.gate_dir) / "post_release").exists():
+            await asyncio.sleep(0.01)
+        raise RuntimeError("late post create failure")
+
+    async def __pre_destroy__(self):
+        (Path(self.gate_dir) / "destroy_started").write_text("")
+        while not (Path(self.gate_dir) / "destroy_release").exists():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_sub_pool_late_destroy_does_not_unregister_replacement(tmp_path):
+    """A direct sub-pool destroy must not unregister a recreated replacement."""
+    pool = await _new_pool(n_process=1)
+    async with pool:
+        main_address = pool.external_address
+        sub_address = pool._config.get_external_addresses()[1]
+        uid = "sub-reverse-order"
+
+        create_task = asyncio.create_task(
+            create_actor(
+                _FileGatedActor,
+                str(tmp_path),
+                address=sub_address,
+                uid=uid,
+            )
+        )
+        for _ in range(1000):
+            if (tmp_path / "post_started").exists():
+                break
+            await asyncio.sleep(0.01)
+        assert (tmp_path / "post_started").exists()
+
+        sub_ref = create_actor_ref(sub_address, uid)
+        destroy_task = asyncio.create_task(destroy_actor(sub_ref))
+        for _ in range(1000):
+            if (tmp_path / "destroy_started").exists():
+                break
+            await asyncio.sleep(0.01)
+        assert (tmp_path / "destroy_started").exists()
+
+        # old post-create fails, freeing the uid; a replacement is created and
+        # registered with the main pool while the old destroy is parked
+        (tmp_path / "post_release").write_text("")
+        with pytest.raises(RuntimeError, match="late post create failure"):
+            await create_task
+        replacement = await create_actor(_TestActor, address=sub_address, uid=uid)
+        main_ref = create_actor_ref(main_address, uid)
+        for _ in range(200):
+            if await has_actor(main_ref):
+                break
+            await asyncio.sleep(0.01)
+        assert await has_actor(main_ref) is True
+        assert await replacement.add(1) == 1
+
+        # releasing the old destroy must not unregister the replacement
+        (tmp_path / "destroy_release").write_text("")
+        await destroy_task
+        assert await has_actor(main_ref) is True
+        assert await replacement.add(1) == 2

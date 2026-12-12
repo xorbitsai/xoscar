@@ -1056,9 +1056,19 @@ class SubActorPoolBase(ActorPoolBase):
 
     @implements(AbstractActorPool.destroy_actor)
     async def destroy_actor(self, message: DestroyActorMessage) -> ResultMessageType:
+        actor_id = message.actor_ref.uid
+        actor = self._actors.get(actor_id)
         result = await super().destroy_actor(message)
-        if isinstance(result, ResultMessage) and not message.from_main:
-            # sync back to main actor pool
+        if (
+            isinstance(result, ResultMessage)
+            and not message.from_main
+            and actor is not None
+            and self._actors.get(actor_id) is None
+        ):
+            # Only sync the destroy back to the main pool when this request
+            # actually removed its actor. If the uid was reused while
+            # ``__pre_destroy__`` was awaiting, the replacement stays
+            # registered locally and must stay registered on the main pool too.
             await self.notify_main_pool_to_destroy(message)
         return result
 
