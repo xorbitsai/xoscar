@@ -96,3 +96,61 @@ You can destroy an actor and release corresponding resources by its reference.
 .. code-block:: python
 
    await xo.destroy_actor(actor_ref)
+
+Call timeouts and cancellation
+------------------------------
+
+Every call can carry a caller-side reply deadline. The deadline starts after
+the request has been sent: connection setup, argument serialization and the
+send itself are not covered, only waiting for the reply is. When it expires,
+the call fails with ``xo.ActorTimeoutError`` and a best-effort cancel request
+is sent to the actor process in the background, so a hung actor no longer
+blocks the caller forever. A non-positive timeout is rejected with
+``ValueError``. A timed-out call may still have been executed on the actor (the
+cancel is best effort), so retrying it can duplicate side effects.
+
+The deadline is only available for references that perform an RPC.
+``xo.actor_ref()`` returns a local reference when the actor lives in the same
+process; passing ``timeout`` to such a local reference raises ``ValueError``
+instead of silently ignoring it.
+
+.. code-block:: python
+
+   try:
+       await actor_ref.method_a.options(timeout=10)(1, 2)
+   except xo.ActorTimeoutError:
+       # the caller gave up; the call may or may not have been executed
+       ...
+
+Cancelling a task that awaits an actor call asks the actor process to cancel
+the corresponding call. The cancellation is best-effort: a synchronous actor
+method cannot be interrupted and an ``async`` method is only interrupted at an
+``await`` point. If the actor catches the cancellation and returns a value,
+that value is returned to the caller.
+
+Error handling
+--------------
+
+Failures of actor calls share the ``xo.ActorError`` base class:
+
+- ``xo.ActorUnavailableError`` - the destination is temporarily unreachable
+  (connection lost, process restarting); ``retryable`` is ``True``.
+  ``xo.ServerClosed`` is a subclass kept for backward compatibility.
+- ``xo.ActorDiedError`` - the actor is known to be gone; ``retryable`` is
+  ``False`` and a machine readable ``reason`` may be attached.
+  ``xo.ActorNotExist`` is a subclass.
+- ``xo.ActorTimeoutError`` - the caller-side deadline expired.
+
+User exceptions raised in an actor method are re-raised in the caller with
+their original type (and the remote address / pid attached).
+
+.. code-block:: python
+
+   try:
+       await actor_ref.method_a(1, 2)
+   except xo.ActorUnavailableError:
+       # may be retried (at-least-once semantics)
+       ...
+   except xo.ActorError:
+       # do not retry blindly
+       ...

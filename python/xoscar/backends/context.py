@@ -29,7 +29,7 @@ from ..api import Actor
 from ..context import BaseActorContext
 from ..core import ActorRef, BufferRef, FileObjectRef, create_local_actor_ref
 from ..debug import debug_async_timeout, detect_cycle_send
-from ..errors import CannotCancelTask
+from ..errors import ActorTimeoutError, CannotCancelTask
 from ..utils import dataslots, fix_all_zero_ip
 from .allocate_strategy import AddressSpecified, AllocateStrategy
 from .communication import Client, DummyClient, NixlClient, UCXClient
@@ -57,6 +57,10 @@ from .router import Router
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRANSFER_BLOCK_SIZE = 4 * 1024**2
+
+#: Upper bound of the best-effort cancel round trip. Cancelling happens in the
+#: background so a hung target can never block the caller that timed out.
+CANCELLATION_RPC_TIMEOUT = 1.0
 
 
 def _env_int(name: str, default: int) -> int:
@@ -210,7 +214,7 @@ class ProfilingContext:
 
 
 class IndigenActorContext(BaseActorContext):
-    __slots__ = ("_caller", "_lock")
+    __slots__ = ("_caller", "_lock", "_background_tasks")
 
     support_allocate_strategy = True
 
@@ -218,6 +222,11 @@ class IndigenActorContext(BaseActorContext):
         BaseActorContext.__init__(self, address)
         self._caller = ActorCaller()
         self._lock = asyncio.Lock()
+        # Strong references to background cancel tasks so they cannot be GC'ed
+        # before they finish. Only mutated from event-loop callbacks (add and
+        # discard are GIL-atomic) and never iterated, so a context shared by
+        # multiple threads/loops does not need an extra lock for this set.
+        self._background_tasks: set[asyncio.Task] = set()
 
     def __del__(self):
         self._caller.cancel_tasks()
@@ -228,6 +237,7 @@ class IndigenActorContext(BaseActorContext):
         message: _MessageBase,
         wait: bool = True,
         proxy_addresses: list[str] | None = None,
+        cleanup_on_cancel: bool = False,
     ) -> Union[ResultMessage, ErrorMessage, asyncio.Future]:
         return await self._caller.call(
             Router.get_instance_or_empty(),
@@ -235,6 +245,7 @@ class IndigenActorContext(BaseActorContext):
             message,
             wait=wait,
             proxy_addresses=proxy_addresses,
+            cleanup_on_cancel=cleanup_on_cancel,
         )
 
     async def _call_with_client(
@@ -255,9 +266,10 @@ class IndigenActorContext(BaseActorContext):
         local_buffers: list,
         meta_message: _MessageBase,
         wait: bool = True,
+        cleanup_on_cancel: bool = False,
     ) -> Union[ResultMessage, ErrorMessage, asyncio.Future]:
         return await self._caller.call_send_buffers(
-            client, local_buffers, meta_message, wait
+            client, local_buffers, meta_message, wait, cleanup_on_cancel
         )
 
     @staticmethod
@@ -273,7 +285,36 @@ class IndigenActorContext(BaseActorContext):
         address: str,
         message: _MessageBase,
         proxy_addresses: list[str] | None = None,
+        timeout: float | None = None,
     ):
+        if timeout is not None and timeout > 0:
+            # ``asyncio.wait`` is used instead of ``asyncio.wait_for`` on
+            # purpose: it creates no extra inner task and is not affected by
+            # the ``wait_for`` cancellation race on Python 3.10/3.11
+            # (gh-86296). The future itself must survive the timeout so the
+            # caller can decide to abandon the outcome.
+            try:
+                await asyncio.wait((future,), timeout=timeout)
+            except asyncio.CancelledError:
+                if not future.done():
+                    future.cancel()
+                self._schedule_cancel(address, message.message_id, proxy_addresses)
+                raise
+            if future.done():
+                # Includes the race where the response completed just as the
+                # deadline fired: never report a timeout for a known outcome.
+                return future.result()
+            # The local deadline expired: fail fast and try to cancel the
+            # call on the server in the background. Never await the cancel
+            # round trip here - the target may be exactly what is hanging.
+            future.cancel()
+            self._schedule_cancel(address, message.message_id, proxy_addresses)
+            content = getattr(message, "content", None)
+            target = repr(content[0]) if content else type(message).__name__
+            raise ActorTimeoutError(
+                f"Calling {target} on {address} timed out after {timeout}s"
+            ) from None
+
         try:
             await asyncio.shield(future)
         except asyncio.CancelledError:
@@ -286,9 +327,52 @@ class IndigenActorContext(BaseActorContext):
             except CannotCancelTask:
                 # cancel failed, already finished
                 raise asyncio.CancelledError
-        except:  # noqa: E722  # nosec  # pylint: disable=bare-except
+        except Exception:
+            # the outcome is an exception: re-raised by the await below
             pass
         return await future
+
+    def _schedule_cancel(
+        self,
+        address: str,
+        cancel_message_id: bytes,
+        proxy_addresses: list[str] | None = None,
+    ):
+        """Cancel a call on the server without blocking the caller."""
+
+        async def _cancel():
+            try:
+                await asyncio.wait_for(
+                    self.cancel(
+                        address,
+                        cancel_message_id,
+                        proxy_addresses=proxy_addresses,
+                    ),
+                    CANCELLATION_RPC_TIMEOUT,
+                )
+            except CannotCancelTask:
+                # already finished / too late, nothing to do
+                pass
+            except asyncio.TimeoutError:
+                logger.debug(
+                    "Timeout while cancelling message %s on %s",
+                    cancel_message_id.hex(),
+                    address,
+                )
+            except Exception:  # pragma: no cover - best effort
+                logger.debug(
+                    "Failed to cancel message %s on %s",
+                    cancel_message_id.hex(),
+                    address,
+                    exc_info=True,
+                )
+
+        try:
+            task = asyncio.create_task(_cancel())
+        except RuntimeError:  # pragma: no cover - no running loop
+            return
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def create_actor(
         self,
@@ -415,7 +499,17 @@ class IndigenActorContext(BaseActorContext):
         message: Tuple,
         wait_response: bool = True,
         profiling_context: ProfilingContext | None = None,
+        timeout: float | None = None,
     ):
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(
+                f"timeout must be a positive finite number or None, got {timeout!r}"
+            )
         send_message = SendMessage(
             new_message_id(),
             actor_ref,
@@ -438,6 +532,9 @@ class IndigenActorContext(BaseActorContext):
                 send_message,
                 wait=False,
                 proxy_addresses=actor_ref.proxy_addresses,
+                # only a caller-side deadline can cancel this future, so
+                # pay for the cleanup callback only when a timeout is used
+                cleanup_on_cancel=timeout is not None,
             )
             if wait_response:
                 result = await self._wait(
@@ -445,6 +542,7 @@ class IndigenActorContext(BaseActorContext):
                     actor_ref.address,
                     send_message,
                     proxy_addresses=actor_ref.proxy_addresses,
+                    timeout=timeout,
                 )
                 return self._process_result_message(result)
             else:

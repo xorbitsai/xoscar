@@ -18,15 +18,55 @@ class XoscarError(Exception):
     pass
 
 
+class ActorError(XoscarError):
+    """Base class of errors describing a failure of a remote actor call.
+
+    Callers can use :attr:`retryable` to decide whether retrying the same
+    call has a chance to succeed.
+    """
+
+    #: Whether a caller may retry the operation and see it succeed.
+    retryable = False
+
+
+class ActorUnavailableError(ActorError):
+    """The destination is currently unreachable (process restarting, connection lost).
+
+    The call may have been executed or not; retrying is allowed but can
+    duplicate side effects (at-least-once semantics).
+    """
+
+    retryable = True
+
+
+class ActorDiedError(ActorError):
+    """The target actor is known to be gone.
+
+    Retrying against the same actor is useless; the caller should decide
+    whether to recreate it or fall back.
+    """
+
+    retryable = False
+
+    def __init__(self, *args, reason: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        #: An optional machine readable reason, e.g. ``WORKER_DIED``.
+        self.reason = reason
+
+
+class ActorNotExist(ActorDiedError):
+    pass
+
+
+class ActorTimeoutError(ActorError):
+    """The caller-side deadline of an actor call expired."""
+
+
 class ReconstructWorkerError(XoscarError):
     pass
 
 
 class ActorPoolNotStarted(XoscarError):
-    pass
-
-
-class ActorNotExist(XoscarError):
     pass
 
 
@@ -46,16 +86,22 @@ class SlotStateError(XoscarError):
     pass
 
 
-class ServerClosed(XoscarError):
-    pass
+class ServerClosed(ActorUnavailableError):
+    """A connection to a remote pool was closed.
+
+    Kept for backward compatibility: it is now a kind of
+    :class:`ActorUnavailableError`, so new code can catch the parent class.
+    """
 
 
 class CannotCancelTask(XoscarError):
     pass
 
 
-class SendMessageFailed(XoscarError):
-    pass
+class SendMessageFailed(ActorUnavailableError):
+    # The failure usually means the message/result could not be serialized,
+    # which retrying would not fix.
+    retryable = False
 
 
 class Return(XoscarError):
