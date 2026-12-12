@@ -149,8 +149,9 @@ cdef class BaseActorContext:
         profiling_context: ProfilingContext
             The profiling context.
         timeout: float | None
-            Caller-side deadline in seconds for waiting for the response.
-            ``None`` means waiting forever.
+            Caller-side reply timeout in seconds. The deadline starts after
+            the message has been sent; connection setup, serialization and the
+            send itself are not covered. ``None`` means waiting forever.
 
         Returns
         -------

@@ -318,6 +318,11 @@ cdef class LocalActorRefMethod:
             method, actor._handle_actor_result, (<_BaseActor>actor)._lock, args, kwargs)
 
     def options(self, **options):
+        if "timeout" in options:
+            raise ValueError(
+                "timeout is not supported for local actor references; "
+                "use an RPC ActorRef for caller-side deadlines"
+            )
         return self
 
     def send(self, *args, **kwargs):

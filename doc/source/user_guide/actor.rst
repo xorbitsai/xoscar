@@ -100,12 +100,19 @@ You can destroy an actor and release corresponding resources by its reference.
 Call timeouts and cancellation
 ------------------------------
 
-Every call can carry a caller-side deadline. When it expires, the call fails
-with ``xo.ActorTimeoutError`` and a best-effort cancel request is sent to the
-actor process in the background, so a hung actor no longer blocks the caller
-forever. A non-positive timeout is rejected with ``ValueError``. A timed-out
-call may still have been executed on the actor (the cancel is best effort), so
-retrying it can duplicate side effects.
+Every call can carry a caller-side reply deadline. The deadline starts after
+the request has been sent: connection setup, argument serialization and the
+send itself are not covered, only waiting for the reply is. When it expires,
+the call fails with ``xo.ActorTimeoutError`` and a best-effort cancel request
+is sent to the actor process in the background, so a hung actor no longer
+blocks the caller forever. A non-positive timeout is rejected with
+``ValueError``. A timed-out call may still have been executed on the actor (the
+cancel is best effort), so retrying it can duplicate side effects.
+
+The deadline is only available for references that perform an RPC.
+``xo.actor_ref()`` returns a local reference when the actor lives in the same
+process; passing ``timeout`` to such a local reference raises ``ValueError``
+instead of silently ignoring it.
 
 .. code-block:: python
 

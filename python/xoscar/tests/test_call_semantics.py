@@ -22,13 +22,14 @@ import types
 
 import pytest
 
-from .. import Actor, create_actor, create_actor_pool, create_actor_ref
+from .. import Actor, actor_ref, create_actor, create_actor_pool, create_actor_ref
 from ..backends.allocate_strategy import ProcessIndex
 from ..backends.communication.errors import ChannelClosed
 from ..backends.context import IndigenActorContext
 from ..backends.core import ActorCallerThreadLocal
-from ..backends.message import ResultMessage, SendMessage, new_message_id
+from ..backends.message import ErrorMessage, ResultMessage, SendMessage, new_message_id
 from ..context import get_context
+from ..core import LocalActorRef
 from ..errors import ActorTimeoutError, CannotCancelTask, ServerClosed
 from ..utils import get_next_port
 
@@ -270,6 +271,70 @@ async def test_wait_without_timeout_and_failing_future():
 
 
 @pytest.mark.asyncio
+async def test_no_deadline_actor_error_is_not_masked(monkeypatch):
+    async def fake_cancel(self, address, cancel_message_id, proxy_addresses=None):
+        return None
+
+    monkeypatch.setattr(IndigenActorContext, "cancel", fake_cancel)
+    context = IndigenActorContext()
+    ref = create_actor_ref("fake://dest", b"uid")
+    message = SendMessage(new_message_id(), ref, ("ping", 0, (), {}))
+    future = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(context._wait(future, "fake://dest", message))
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+
+    # an error raised by the actor itself (even from its cancellation cleanup)
+    # must still reach the caller after the cancellation request was accepted
+    error = ValueError("cleanup failed")
+    future.set_result(
+        ErrorMessage(message.message_id, "fake://dest", 1, ValueError, error, None)
+    )
+    result = await task
+    assert isinstance(result, ErrorMessage)
+    with pytest.raises(ValueError, match="cleanup failed"):
+        IndigenActorContext._process_result_message(result)
+
+
+@pytest.mark.asyncio
+async def test_cannot_cancel_raises_cancelled_without_waiting_reply(monkeypatch):
+    async def fake_cancel(self, *args, **kwargs):
+        raise CannotCancelTask("too late")
+
+    monkeypatch.setattr(IndigenActorContext, "cancel", fake_cancel)
+    context = IndigenActorContext()
+    ref = create_actor_ref("fake://dest", b"uid")
+    message = SendMessage(new_message_id(), ref, ("ping", 0, (), {}))
+    future = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(context._wait(future, "fake://dest", message))
+    await asyncio.sleep(0)
+    task.cancel()
+
+    # the base contract: when the cancel is refused because the call already
+    # finished, report cancellation immediately instead of waiting for a reply
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+    assert not future.done()
+
+
+@pytest.mark.asyncio
+async def test_local_actor_ref_rejects_timeout():
+    pool = await create_actor_pool("127.0.0.1:" + str(get_next_port()), n_process=0)
+    async with pool:
+        ref = await create_actor(_SlowActor, address=pool.external_address)
+        local_ref = await actor_ref(ref.uid, address=pool.external_address)
+        assert isinstance(local_ref, LocalActorRef)
+
+        # a local reference cannot observe a caller-side deadline; reject the
+        # option instead of silently ignoring it
+        with pytest.raises(ValueError, match="not supported for local actor"):
+            local_ref.ping.options(timeout=0.1)
+        assert await local_ref.ping() == 1
+
+
+@pytest.mark.asyncio
 async def test_call_send_buffers_success_path():
     caller, client, message = _new_caller_and_client()
     task = asyncio.create_task(caller.call_send_buffers(client, [], message))
@@ -405,22 +470,3 @@ async def test_stale_buffer_call_cleanup_keeps_newer_registration():
     old_future.cancel()
     await asyncio.sleep(0)
     assert caller._client_to_message_futures[client][message.message_id] is newer_future
-
-
-@pytest.mark.asyncio
-async def test_cancelled_wait_masks_late_failure(monkeypatch):
-    monkeypatch.setattr(IndigenActorContext, "_schedule_cancel", lambda *a, **k: None)
-    context = IndigenActorContext()
-    ref = create_actor_ref("fake://dest", b"uid")
-    message = SendMessage(new_message_id(), ref, ("ping", 0, (), {}))
-    future = asyncio.get_running_loop().create_future()
-    task = asyncio.create_task(context._wait(future, "fake://dest", message))
-    await asyncio.sleep(0)
-    task.cancel()
-    await asyncio.sleep(0)
-    future.set_exception(RuntimeError("boom"))
-
-    # the caller already cancelled: a late failure of the abandoned call must
-    # not mask the cancellation
-    with pytest.raises(asyncio.CancelledError):
-        await task
