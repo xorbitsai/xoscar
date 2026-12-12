@@ -315,9 +315,11 @@ class IndigenActorContext(BaseActorContext):
                 f"Calling {target} on {address} timed out after {timeout}s"
             ) from None
 
+        cancelled = False
         try:
             await asyncio.shield(future)
         except asyncio.CancelledError:
+            cancelled = True
             # Cancellation is a request: the actor may still catch it and
             # return a value, so keep waiting for the final outcome.  The
             # cancel round trip happens in the background so a hung target
@@ -326,7 +328,23 @@ class IndigenActorContext(BaseActorContext):
         except Exception:
             # the outcome is an exception: re-raised by the await below
             pass
-        return await future
+        try:
+            result = await future
+        except Exception:
+            if cancelled:
+                # The caller already cancelled and the cancel request was best
+                # effort.  A later failure of the abandoned call (e.g. a
+                # forwarding/serialization error when the cancel cannot overtake
+                # the in-flight request) must not mask the cancellation.  A
+                # successful actor result is still returned below.
+                raise asyncio.CancelledError from None
+            raise
+        if cancelled and isinstance(result, ErrorMessage):
+            # Same as above, but the call failed with an error message instead
+            # of raising directly.  Surface the cancellation rather than the
+            # late failure of the request the caller already abandoned.
+            raise asyncio.CancelledError from None
+        return result
 
     def _schedule_cancel(
         self,
