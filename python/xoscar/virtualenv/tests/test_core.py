@@ -163,11 +163,13 @@ def test_system_package_with_custom_marker():
         ),
         # Standard markers keep extras and direct references
         (
-            {"sys_platform": "linux"},
+            {"sys_platform": "linux", "python_version": "3.12"},
             [
                 "xoscar[nixl]>=0.11.1 ; sys_platform=='linux'",
                 "foo @ https://example.com/foo-1.0-py3-none-any.whl ; "
-                "sys_platform == 'linux'",
+                "sys_platform in 'linux,darwin' and python_version == '3.12.*'",
+                "bar @ https://example.com/bar-1.0-py3-none-any.whl ; "
+                "python_version == '3.11.*'",
             ],
             [
                 "xoscar[nixl]>=0.11.1",

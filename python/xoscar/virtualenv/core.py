@@ -367,7 +367,7 @@ def filter_requirements(requirements: list[str], **variables) -> list[str]:
                 continue
 
             try:
-                req = Requirement(f"{req_part}; {marker_part}")
+                req = Requirement(f"{req_part} ; {marker_part}")
                 try:
                     marker_ok = req.marker is None or req.marker.evaluate(env)
                 except Exception:
