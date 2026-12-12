@@ -69,7 +69,9 @@ class DummyChannel(Channel):
         return ChannelType.local
 
     @implements(Channel.send)
-    async def send(self, message: Any):
+    async def send(self, message: Any, ordered: bool = False):
+        # the dummy channel hands the message to an in-process queue, so
+        # submission order is naturally preserved and ``ordered`` is a no-op
         if self._closed.is_set():  # pragma: no cover
             raise ChannelClosed("Channel already closed, cannot send message")
         # put message directly into queue

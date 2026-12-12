@@ -226,7 +226,7 @@ cdef class BaseActorContext:
         """
         return FileObjectRef.create(file_object, address, new_random_id(32))
 
-    async def copy_to_buffers(self, local_buffers: List, remote_buffer_refs: List[BufferRef], block_size: Optional[int] = None):
+    async def copy_to_buffers(self, local_buffers: List, remote_buffer_refs: List[BufferRef], block_size: Optional[int] = None, timeout: Optional[float] = None):
         """
         Copy local buffers to remote buffers.
         Parameters
@@ -237,10 +237,13 @@ cdef class BaseActorContext:
             Remote buffer refs
         block_size
             Transfer block size when non-ucx
+        timeout
+            Overall deadline in seconds; None falls back to
+            ``XOSCAR_TRANSFER_TIMEOUT``.
         """
         raise NotImplementedError
 
-    async def copy_to_fileobjs(self, local_fileobjs: list, remote_fileobj_refs: List[FileObjectRef], block_size: Optional[int] = None):
+    async def copy_to_fileobjs(self, local_fileobjs: list, remote_fileobj_refs: List[FileObjectRef], block_size: Optional[int] = None, timeout: Optional[float] = None):
         """
         Copy local file objs to remote file objs.
         Parameters
@@ -251,6 +254,9 @@ cdef class BaseActorContext:
             Remote file object refs
         block_size
             Transfer block size when non-ucx
+        timeout
+            Overall deadline in seconds; None falls back to
+            ``XOSCAR_TRANSFER_TIMEOUT``.
         """
         raise NotImplementedError
 
@@ -343,7 +349,7 @@ cdef class ClientActorContext(BaseActorContext):
         context = self._get_backend_context(address)
         return context.file_object_ref(address, file_object)
 
-    def copy_to(self, local_buffers_or_fileobjs: list, remote_refs: List[Union[BufferRef, FileObjectRef]], block_size: Optional[int] = None):
+    def copy_to(self, local_buffers_or_fileobjs: list, remote_refs: List[Union[BufferRef, FileObjectRef]], block_size: Optional[int] = None, timeout: Optional[float] = None):
         if len(local_buffers_or_fileobjs) == 0 or len(remote_refs) == 0:
             raise ValueError("Nothing to transfer since the length of `local_buffers_or_fileobjs` or `remote_refs` is 0.")
         assert (
@@ -360,10 +366,25 @@ cdef class ClientActorContext(BaseActorContext):
         remote_ref = remote_refs[0]
         address = remote_ref.address
         context = self._get_backend_context(address)
+        # keep calling the old three-argument form when no timeout is
+        # requested so that third-party backend contexts implementing the
+        # previous `BaseActorContext` interface keep working
         if isinstance(remote_ref, BufferRef):
-            return context.copy_to_buffers(local_buffers_or_fileobjs, remote_refs, block_size)
+            if timeout is None:
+                return context.copy_to_buffers(
+                    local_buffers_or_fileobjs, remote_refs, block_size
+                )
+            return context.copy_to_buffers(
+                local_buffers_or_fileobjs, remote_refs, block_size, timeout=timeout
+            )
         else:
-            return context.copy_to_fileobjs(local_buffers_or_fileobjs, remote_refs, block_size)
+            if timeout is None:
+                return context.copy_to_fileobjs(
+                    local_buffers_or_fileobjs, remote_refs, block_size
+                )
+            return context.copy_to_fileobjs(
+                local_buffers_or_fileobjs, remote_refs, block_size, timeout=timeout
+            )
 
 
 def register_backend_context(scheme, cls):

@@ -49,7 +49,7 @@ class Channel(ABC):
         self.compression = compression
 
     @abstractmethod
-    async def send(self, message: Any):
+    async def send(self, message: Any, ordered: bool = False):
         """
         Send data to dest. There should be only one send for one recv, otherwise recv messages
         may overlap.
@@ -58,6 +58,12 @@ class Channel(ABC):
         ----------
         message:
             data that sent to dest.
+        ordered:
+            when True, the frame must be written to the wire in the order ``send``
+            was called on this channel. Channels that write immediately (or that
+            are used by a single task) may ignore it; the socket channel uses an
+            extra lock that only covers serialization and the frame write, so
+            replies can still be pipelined.
         """
 
     @abstractmethod
@@ -274,7 +280,11 @@ class Client(ABC):
         return dict()
 
     @implements(Channel.send)
-    async def send(self, message):
+    async def send(self, message, ordered: bool = False):
+        # callers only pass ordered=True for the built-in socket clients; keep
+        # the old single-argument call for third-party channels and adapters
+        if ordered:
+            return await self.channel.send(message, ordered=True)
         return await self.channel.send(message)
 
     @implements(Channel.recv)
