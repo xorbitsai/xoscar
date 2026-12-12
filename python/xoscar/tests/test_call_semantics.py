@@ -405,3 +405,22 @@ async def test_stale_buffer_call_cleanup_keeps_newer_registration():
     old_future.cancel()
     await asyncio.sleep(0)
     assert caller._client_to_message_futures[client][message.message_id] is newer_future
+
+
+@pytest.mark.asyncio
+async def test_cancelled_wait_masks_late_failure(monkeypatch):
+    monkeypatch.setattr(IndigenActorContext, "_schedule_cancel", lambda *a, **k: None)
+    context = IndigenActorContext()
+    ref = create_actor_ref("fake://dest", b"uid")
+    message = SendMessage(new_message_id(), ref, ("ping", 0, (), {}))
+    future = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(context._wait(future, "fake://dest", message))
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    future.set_exception(RuntimeError("boom"))
+
+    # the caller already cancelled: a late failure of the abandoned call must
+    # not mask the cancellation
+    with pytest.raises(asyncio.CancelledError):
+        await task
