@@ -298,6 +298,22 @@ async def test_alternating_targets_keep_metadata(peers):
     )
 
 
+async def test_finish_synchronizes_only_current_targets(peers, monkeypatch):
+    source, target, call = peers
+    targets = [np.zeros(16, dtype="u1") for _ in range(3)]
+    src = np.arange(16, dtype="u1")
+    for i, dest in enumerate(targets[:2]):
+        await source.copy_buffers([src], refs_for([dest], f"warm{i}-"), call)
+    synchronized = []
+    monkeypatch.setattr(nixl, "_synchronize", lambda b: synchronized.append(list(b)))
+    await source.copy_buffers([src], refs_for([targets[2]], "last-"), call)
+    # The cache still holds the earlier targets, but finish fences this copy only.
+    assert len(target._buffers) == 3
+    assert any(b[0] is targets[2] for b in synchronized if len(b) == 1)
+    assert not any(len(b) > 1 for b in synchronized)
+    assert target._pending is None and target._pending_buffers == []
+
+
 async def test_cache_limit_replaces_accumulated_regions(peers, monkeypatch):
     source, target, call = peers
     monkeypatch.setattr(nixl, "_REGISTRATION_CACHE_BYTES", 24)

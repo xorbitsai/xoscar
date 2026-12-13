@@ -31,8 +31,9 @@ from .socket import SocketChannel, SocketClient, SocketServer
 
 logger = logging.getLogger(__name__)
 
-# Retain only the most recent batch per connection, limited by its byte size.
-# Larger batches are registered for the duration of a single copy only.
+# Registered regions accumulate per connection while their total byte size
+# fits this limit; a batch that does not fit replaces them. A batch larger than
+# the limit is registered for the duration of a single copy only.
 _REGISTRATION_CACHE_BYTES = 256 * 1024**2
 
 
@@ -163,6 +164,7 @@ class NixlChannel(SocketChannel):
         self._remote_generation = None
         self._remote_agent = None
         self._pending = None
+        self._pending_buffers = []
         self._copy_lock = asyncio.Lock()
         self._inflight = None
         self._closing = False
@@ -285,11 +287,15 @@ class NixlChannel(SocketChannel):
                 else None
             )
             self._pending = token
+            self._pending_buffers = buffers
             return self._generation, metadata, descriptions
         if operation == "finish":
             if token != self._pending:
                 raise ValueError("Unknown NIXL copy")
-            _synchronize(self._buffers)
+            # Fence only this copy's targets: the registration cache can hold
+            # buffers on other devices that this copy did not write.
+            buffers, self._pending_buffers = self._pending_buffers, []
+            _synchronize(buffers)
             self._pending = None
             self._trim_registration_cache()
             return True
@@ -449,6 +455,7 @@ class NixlChannel(SocketChannel):
         finally:
             self._agent = None
             self._pending = None
+            self._pending_buffers = []
             await super().close()
 
 
