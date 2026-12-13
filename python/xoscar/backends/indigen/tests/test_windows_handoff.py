@@ -47,11 +47,12 @@ def clear_router():
 
 
 _TWO_POOLS = """
-import asyncio, json, os, sys
+import asyncio, os, sys
 from pathlib import Path
 import psutil
 import xoscar as xo
 from xoscar.backends.allocate_strategy import RandomSubPool
+from xoscar.backends.indigen.tests.test_manager_handoff import write_json
 class Actor(xo.StatelessActor):
     def pid(self):
         return os.getpid()
@@ -63,10 +64,10 @@ async def main():
     unrelated_process = next(iter(unrelated.sub_processes.values()))
     # Stop both watchdogs: only Job Object cleanup can end this process.
     psutil.Process(unrelated_process.pid).suspend()
-    Path(sys.argv[1]).write_text(json.dumps({
+    write_json(Path(sys.argv[1]), {
         "address": ref.address, "pid": await ref.pid(),
         "unrelated": unrelated_process.identity,
-    }))
+    })
     await old.handoff_to(sys.argv[2])
     os._exit(0)
 asyncio.run(main())
