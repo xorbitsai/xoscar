@@ -74,6 +74,46 @@ def _describe_buffer(buffer, writable=False):
     return "DRAM", (array.ctypes.data, array.nbytes, 0)
 
 
+def _contains(region, item):
+    (kind, (start, size, device)), (item_kind, (addr, length, item_device)) = (
+        region,
+        item,
+    )
+    return (
+        kind == item_kind
+        and device == item_device
+        and start <= addr
+        and addr + length <= start + size
+    )
+
+
+def _overlaps(region, item):
+    (kind, (start, size, device)), (item_kind, (addr, length, item_device)) = (
+        region,
+        item,
+    )
+    return (
+        kind == item_kind
+        and device == item_device
+        and addr < start + size
+        and start < addr + length
+    )
+
+
+def _merge_regions(items):
+    merged = []
+    for kind, (start, size, device) in sorted(
+        items, key=lambda item: (item[0], item[1][2], item[1][0])
+    ):
+        if merged and _overlaps(merged[-1], (kind, (start, size, device))):
+            last_kind, (last_start, last_size, _) = merged[-1]
+            end = max(last_start + last_size, start + size)
+            merged[-1] = (last_kind, (last_start, end - last_start, device))
+        else:
+            merged.append((kind, (start, size, device)))
+    return merged
+
+
 def _synchronize(buffers):
     # A device fence covers non-default producer/consumer streams too. NIXL's
     # host API does not establish CUDA stream dependencies on our behalf.
@@ -181,22 +221,35 @@ class NixlChannel(SocketChannel):
         if descriptions is None:
             descriptions = [_describe_buffer(b) for b in buffers]
         _synchronize(buffers)
-        if (
-            len(buffers) == len(self._buffers)
-            and all(a is b for a, b in zip(buffers, self._buffers))
-            and descriptions == self._descriptions
+        used = [(kind, desc) for kind, desc in descriptions if desc[1]]
+        if self._registrations and all(
+            any(_contains(region, item) for region in self._descriptions)
+            for item in used
         ):
+            # Views of registered memory (e.g. prefixes of one slab) need no
+            # new registration. Re-registering would bump the generation and
+            # make the sender reload this agent, opening a new connection.
             return descriptions
         agent = self.agent
+        buffers = list(buffers)
+        regions = _merge_regions(used)
+        if self._registrations:
+            # Keep earlier regions while they fit the cache. Peers that take
+            # turns on one channel (e.g. tensor-parallel shards of one actor)
+            # would otherwise invalidate each other's registration every copy.
+            merged = _merge_regions(list(self._descriptions) + used)
+            if sum(desc[1] for _, desc in merged) <= _REGISTRATION_CACHE_BYTES:
+                buffers = self._buffers + buffers
+                regions = merged
         self._deregister()
-        self._buffers = list(buffers)
-        self._descriptions = descriptions
+        self._buffers = buffers
+        self._descriptions = regions
         self._generation += 1
         try:
             for mem_type in ("DRAM", "VRAM"):
                 regions = [
                     (*desc, "")
-                    for kind, desc in descriptions
+                    for kind, desc in self._descriptions
                     if kind == mem_type and desc[1]
                 ]
                 if regions:

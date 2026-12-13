@@ -93,9 +93,9 @@ async def peers():
     await target.close()
 
 
-def refs_for(buffers):
+def refs_for(buffers, prefix=""):
     return [
-        BufferRef.create(b, "nixl://target:1234", str(i).encode())
+        BufferRef.create(b, "nixl://target:1234", f"{prefix}{i}".encode())
         for i, b in enumerate(buffers)
     ]
 
@@ -246,6 +246,72 @@ async def test_batch_copy_reuses_registration_and_metadata(peers):
     assert len(source.agent.registered) == len(target.agent.registered) == 1
     assert source.agent.metadata_loads == 1
     assert target._pending is None
+
+
+async def test_views_of_registered_memory_keep_metadata(peers):
+    source, target, call = peers
+    base = np.arange(64, dtype="u1")
+    destination = np.zeros(64, dtype="u1")
+    # Persistent prefix views, as P/D slab users keep them.
+    sizes = (8, 32, 64, 8, 32, 16, 64, 8)
+    sources = {n: base[:n] for n in set(sizes)}
+    targets = {n: destination[:n] for n in set(sizes)}
+    refs = {n: refs_for([targets[n]], f"view{n}-") for n in set(sizes)}
+    for size in sizes:
+        base += 1
+        await source.copy_buffers([sources[size]], refs[size], call)
+        np.testing.assert_array_equal(base[:size], destination[:size])
+    # Growing to the whole allocation re-registers twice; smaller views reuse it.
+    assert source.agent.metadata_loads == 3
+    assert len(target.agent.registered) == len(source.agent.registered) == 3
+    assert target._descriptions == [nixl._describe_buffer(destination)]
+
+
+async def test_partial_overlap_merges_into_one_region(peers):
+    source, target, call = peers
+    base = np.arange(64, dtype="u1")
+    destination = np.zeros(64, dtype="u1")
+    views = [destination[0:16], destination[8:40]]
+    for i, view in enumerate((slice(0, 16), slice(8, 40))):
+        refs = refs_for([views[i]], f"part{i}-")
+        await source.copy_buffers([base[view]], refs, call)
+        np.testing.assert_array_equal(base[view], destination[view])
+    assert target._descriptions == [nixl._describe_buffer(destination[:40])]
+    assert source.agent.metadata_loads == 2
+
+
+async def test_alternating_targets_keep_metadata(peers):
+    # Tensor-parallel shards of one actor share a channel and take turns.
+    source, target, call = peers
+    sources = [np.arange(16, dtype="u1") + i for i in range(4)]
+    targets = [np.zeros(16, dtype="u1") for _ in range(4)]
+    refs = [refs_for([t], f"shard{i}-") for i, t in enumerate(targets)]
+    for _ in range(3):
+        for i in range(4):
+            sources[i] += 1
+            await source.copy_buffers([sources[i]], refs[i], call)
+            np.testing.assert_array_equal(sources[i], targets[i])
+    assert source.agent.metadata_loads == 4
+    assert len(target.agent.registered) == 4
+    assert sorted(target._descriptions) == sorted(
+        nixl._describe_buffer(t) for t in targets
+    )
+
+
+async def test_cache_limit_replaces_accumulated_regions(peers, monkeypatch):
+    source, target, call = peers
+    monkeypatch.setattr(nixl, "_REGISTRATION_CACHE_BYTES", 24)
+    a, b, c = (np.zeros(8, dtype="u1") for _ in range(3))
+    src = np.arange(16, dtype="u1")
+    for i, dest in enumerate((a, b, c)):
+        await source.copy_buffers([src[:8]], refs_for([dest], f"r{i}-"), call)
+    assert len(target._descriptions) == 3
+    d = np.zeros(16, dtype="u1")
+    await source.copy_buffers([src], refs_for([d], "big-"), call)
+    np.testing.assert_array_equal(src, d)
+    # The new batch no longer fits with the old ones: it replaces them.
+    assert target._descriptions == [nixl._describe_buffer(d)]
+    assert target._buffers == [d]
 
 
 async def test_replacement_and_cache_limit_release_memory(peers, monkeypatch):
