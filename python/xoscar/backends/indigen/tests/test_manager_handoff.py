@@ -115,6 +115,13 @@ async def wait_until(predicate, timeout=10):
     await asyncio.wait_for(wait(), timeout)
 
 
+def write_json(path, data):
+    # File existence signals readiness. Publish only after closing the writer.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
 async def read_json(path, *, timeout=30):
     # Windows cold starts with coverage and optional dependencies can exceed
     # 10s before a helper and its actor sub pools publish their ready file.
@@ -528,17 +535,17 @@ async def test_linux_pool_cleanup_uses_process_identity(monkeypatch):
 
 
 _SOURCE = """
-import asyncio, json, os, sys
+import asyncio, os, sys
 from pathlib import Path
 import xoscar as xo
 from xoscar.backends.allocate_strategy import RandomSubPool
-from xoscar.backends.indigen.tests.test_manager_handoff import CounterActor
+from xoscar.backends.indigen.tests.test_manager_handoff import CounterActor, write_json
 root, target, mode = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 async def main():
     pool = await xo.create_actor_pool("127.0.0.1", n_process=1)
     ref = await xo.create_actor(CounterActor, uid="counter", address=pool.external_address, allocate_strategy=RandomSubPool())
     value, pid = await ref.add(10)
-    (root / "ready").write_text(json.dumps({"address": ref.address, "pid": pid}))
+    write_json(root / "ready", {"address": ref.address, "pid": pid})
     while not (root / "go").exists():
         await asyncio.sleep(.02)
     if mode == "lost_commit":
@@ -621,12 +628,13 @@ async def test_old_main_process_really_exits(tmp_path, mode, monkeypatch):
 
 
 _TARGET = """
-import asyncio, json, os, sys
+import asyncio, os, sys
 from pathlib import Path
 import xoscar as xo
+from xoscar.backends.indigen.tests.test_manager_handoff import write_json
 async def main():
     pool = await xo.create_actor_pool("127.0.0.1", n_process=0)
-    Path(sys.argv[1]).write_text(json.dumps({"address": pool.external_address}))
+    write_json(Path(sys.argv[1]), {"address": pool.external_address})
     await pool.join()
 asyncio.run(main())
 """
@@ -768,14 +776,15 @@ async def test_incompatible_transport_does_not_change_ownership():
 
 
 _ABANDON_SOURCE = r"""
-import asyncio, json, os, sys
+import asyncio, os, sys
 from pathlib import Path
 import xoscar as xo
 from xoscar.backends.indigen import handoff
+from xoscar.backends.indigen.tests.test_manager_handoff import write_json
 root, target, mode = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 async def main():
     pool = await xo.create_actor_pool("127.0.0.1", n_process=2)
-    (root / "ready").write_text(json.dumps(list(p.identity for p in pool.sub_processes.values())))
+    write_json(root / "ready", [p.identity for p in pool.sub_processes.values()])
     request = handoff._rpc
     async def abandon(pool, address, operation, **content):
         result = await request(pool, address, operation, **content)

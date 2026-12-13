@@ -1734,10 +1734,9 @@ async def test_sub_pool_quit_with_main_pool():
     # kill main process
     p.kill()
     p.join()
-    await asyncio.sleep(1)
 
-    # subprocess should have died
-    assert not psutil.pid_exists(processes[0].pid)
+    # Allow the child to detect the parent's exit and finish shutting down.
+    await asyncio.to_thread(processes[0].wait, timeout=5)
 
 
 def _add(x: int) -> int:
