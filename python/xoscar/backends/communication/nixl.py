@@ -31,8 +31,10 @@ from .socket import SocketChannel, SocketClient, SocketServer
 
 logger = logging.getLogger(__name__)
 
-# Retain only the most recent batch per connection, limited by its byte size.
-# Larger batches are registered for the duration of a single copy only.
+# Registered regions accumulate per connection while the allocations their
+# buffers keep alive fit this limit; a batch that does not fit, or whose
+# allocation sizes are unknown, replaces them. A batch larger than the limit
+# is registered for the duration of a single copy only.
 _REGISTRATION_CACHE_BYTES = 256 * 1024**2
 
 
@@ -72,6 +74,108 @@ def _describe_buffer(buffer, writable=False):
         raise ValueError("NIXL target buffer is read-only")
     array = np.frombuffer(view, dtype=np.uint8)
     return "DRAM", (array.ctypes.data, array.nbytes, 0)
+
+
+def _allocation(buffer):
+    """Return the key and byte size of the allocation a buffer keeps alive.
+
+    A view retains its whole backing allocation, which can be far larger than
+    the registered range. Returns None when the allocation cannot be measured.
+    """
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(buffer, torch.Tensor):
+        try:
+            storage = buffer.untyped_storage()
+            # Only storages from PyTorch's own allocator are resizable. A
+            # zero-copy wrapper (from_numpy, DLPack) exposes just the wrapped
+            # range while its owner, possibly much larger, stays alive.
+            if not storage.resizable():
+                return None
+        except (AttributeError, RuntimeError):
+            return None
+        kind = "VRAM" if buffer.is_cuda else "DRAM"
+        device = max(buffer.get_device(), 0)
+        return (kind, device, storage.data_ptr()), storage.nbytes()
+    if hasattr(buffer, "__cuda_array_interface__"):
+        cupy = sys.modules.get("cupy")
+        if cupy is None or not isinstance(buffer, cupy.ndarray):
+            return None
+        memory = buffer.data.mem
+        # Unowned memory wraps an external allocation of unknown size.
+        unowned = getattr(cupy.cuda, "UnownedMemory", None)
+        if unowned is not None and isinstance(memory, unowned):
+            return None
+        size = getattr(memory, "size", None)
+        if not size:
+            return None
+        return ("VRAM", buffer.device.id, memory.ptr), size
+    owner = buffer
+    while True:
+        if isinstance(owner, memoryview):
+            owner = owner.obj
+        elif isinstance(owner, np.ndarray) and owner.base is not None:
+            owner = owner.base
+        else:
+            break
+    try:
+        view = memoryview(owner)
+    except TypeError:
+        return None
+    if not view.c_contiguous:
+        return None
+    array = np.frombuffer(view, dtype=np.uint8)
+    return ("DRAM", 0, array.ctypes.data), array.nbytes
+
+
+def _retained_bytes(buffers):
+    allocations = {}
+    for buffer in buffers:
+        allocation = _allocation(buffer)
+        if allocation is None:
+            return None
+        key, size = allocation
+        allocations[key] = size
+    return sum(allocations.values())
+
+
+def _contains(region, item):
+    (kind, (start, size, device)), (item_kind, (addr, length, item_device)) = (
+        region,
+        item,
+    )
+    return (
+        kind == item_kind
+        and device == item_device
+        and start <= addr
+        and addr + length <= start + size
+    )
+
+
+def _overlaps(region, item):
+    (kind, (start, size, device)), (item_kind, (addr, length, item_device)) = (
+        region,
+        item,
+    )
+    return (
+        kind == item_kind
+        and device == item_device
+        and addr < start + size
+        and start < addr + length
+    )
+
+
+def _merge_regions(items):
+    merged = []
+    for kind, (start, size, device) in sorted(
+        items, key=lambda item: (item[0], item[1][2], item[1][0])
+    ):
+        if merged and _overlaps(merged[-1], (kind, (start, size, device))):
+            last_kind, (last_start, last_size, _) = merged[-1]
+            end = max(last_start + last_size, start + size)
+            merged[-1] = (last_kind, (last_start, end - last_start, device))
+        else:
+            merged.append((kind, (start, size, device)))
+    return merged
 
 
 def _synchronize(buffers):
@@ -123,6 +227,7 @@ class NixlChannel(SocketChannel):
         self._remote_generation = None
         self._remote_agent = None
         self._pending = None
+        self._pending_buffers = []
         self._copy_lock = asyncio.Lock()
         self._inflight = None
         self._closing = False
@@ -181,22 +286,43 @@ class NixlChannel(SocketChannel):
         if descriptions is None:
             descriptions = [_describe_buffer(b) for b in buffers]
         _synchronize(buffers)
-        if (
-            len(buffers) == len(self._buffers)
-            and all(a is b for a, b in zip(buffers, self._buffers))
-            and descriptions == self._descriptions
+        used = [(kind, desc) for kind, desc in descriptions if desc[1]]
+        if self._registrations and all(
+            any(_contains(region, item) for region in self._descriptions)
+            for item in used
         ):
+            # Views of registered memory (e.g. prefixes of one slab) need no
+            # new registration. Re-registering would bump the generation and
+            # make the sender reload this agent, opening a new connection.
             return descriptions
         agent = self.agent
+        buffers = list(buffers)
+        regions = _merge_regions(used)
+        if self._registrations:
+            # Keep earlier regions while they fit the cache. Peers that take
+            # turns on one channel (e.g. tensor-parallel shards of one actor)
+            # would otherwise invalidate each other's registration every copy.
+            # The budget counts whole backing allocations, not only the
+            # registered ranges: each retained view keeps its owner alive.
+            merged = _merge_regions(list(self._descriptions) + used)
+            accumulated = self._buffers + buffers
+            retained = _retained_bytes(accumulated)
+            if (
+                retained is not None
+                and retained <= _REGISTRATION_CACHE_BYTES
+                and sum(desc[1] for _, desc in merged) <= _REGISTRATION_CACHE_BYTES
+            ):
+                buffers = accumulated
+                regions = merged
         self._deregister()
-        self._buffers = list(buffers)
-        self._descriptions = descriptions
+        self._buffers = buffers
+        self._descriptions = regions
         self._generation += 1
         try:
             for mem_type in ("DRAM", "VRAM"):
                 regions = [
                     (*desc, "")
-                    for kind, desc in descriptions
+                    for kind, desc in self._descriptions
                     if kind == mem_type and desc[1]
                 ]
                 if regions:
@@ -232,11 +358,15 @@ class NixlChannel(SocketChannel):
                 else None
             )
             self._pending = token
+            self._pending_buffers = buffers
             return self._generation, metadata, descriptions
         if operation == "finish":
             if token != self._pending:
                 raise ValueError("Unknown NIXL copy")
-            _synchronize(self._buffers)
+            # Fence only this copy's targets: the registration cache can hold
+            # buffers on other devices that this copy did not write.
+            buffers, self._pending_buffers = self._pending_buffers, []
+            _synchronize(buffers)
             self._pending = None
             self._trim_registration_cache()
             return True
@@ -396,6 +526,7 @@ class NixlChannel(SocketChannel):
         finally:
             self._agent = None
             self._pending = None
+            self._pending_buffers = []
             await super().close()
 
 

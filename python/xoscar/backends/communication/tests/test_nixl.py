@@ -3,6 +3,8 @@
 
 import asyncio
 import ctypes
+import gc
+import weakref
 from unittest import mock
 
 import numpy as np
@@ -93,9 +95,9 @@ async def peers():
     await target.close()
 
 
-def refs_for(buffers):
+def refs_for(buffers, prefix=""):
     return [
-        BufferRef.create(b, "nixl://target:1234", str(i).encode())
+        BufferRef.create(b, "nixl://target:1234", f"{prefix}{i}".encode())
         for i, b in enumerate(buffers)
     ]
 
@@ -246,6 +248,175 @@ async def test_batch_copy_reuses_registration_and_metadata(peers):
     assert len(source.agent.registered) == len(target.agent.registered) == 1
     assert source.agent.metadata_loads == 1
     assert target._pending is None
+
+
+async def test_views_of_registered_memory_keep_metadata(peers):
+    source, target, call = peers
+    base = np.arange(64, dtype="u1")
+    destination = np.zeros(64, dtype="u1")
+    # Persistent prefix views, as P/D slab users keep them.
+    sizes = (8, 32, 64, 8, 32, 16, 64, 8)
+    sources = {n: base[:n] for n in set(sizes)}
+    targets = {n: destination[:n] for n in set(sizes)}
+    refs = {n: refs_for([targets[n]], f"view{n}-") for n in set(sizes)}
+    for size in sizes:
+        base += 1
+        await source.copy_buffers([sources[size]], refs[size], call)
+        np.testing.assert_array_equal(base[:size], destination[:size])
+    # Growing to the whole allocation re-registers twice; smaller views reuse it.
+    assert source.agent.metadata_loads == 3
+    assert len(target.agent.registered) == len(source.agent.registered) == 3
+    assert target._descriptions == [nixl._describe_buffer(destination)]
+
+
+async def test_partial_overlap_merges_into_one_region(peers):
+    source, target, call = peers
+    base = np.arange(64, dtype="u1")
+    destination = np.zeros(64, dtype="u1")
+    views = [destination[0:16], destination[8:40]]
+    for i, view in enumerate((slice(0, 16), slice(8, 40))):
+        refs = refs_for([views[i]], f"part{i}-")
+        await source.copy_buffers([base[view]], refs, call)
+        np.testing.assert_array_equal(base[view], destination[view])
+    assert target._descriptions == [nixl._describe_buffer(destination[:40])]
+    assert source.agent.metadata_loads == 2
+
+
+async def test_alternating_targets_keep_metadata(peers):
+    # Tensor-parallel shards of one actor share a channel and take turns.
+    source, target, call = peers
+    sources = [np.arange(16, dtype="u1") + i for i in range(4)]
+    targets = [np.zeros(16, dtype="u1") for _ in range(4)]
+    refs = [refs_for([t], f"shard{i}-") for i, t in enumerate(targets)]
+    for _ in range(3):
+        for i in range(4):
+            sources[i] += 1
+            await source.copy_buffers([sources[i]], refs[i], call)
+            np.testing.assert_array_equal(sources[i], targets[i])
+    assert source.agent.metadata_loads == 4
+    assert len(target.agent.registered) == 4
+    assert sorted(target._descriptions) == sorted(
+        nixl._describe_buffer(t) for t in targets
+    )
+
+
+async def test_finish_synchronizes_only_current_targets(peers, monkeypatch):
+    source, target, call = peers
+    targets = [np.zeros(16, dtype="u1") for _ in range(3)]
+    src = np.arange(16, dtype="u1")
+    for i, dest in enumerate(targets[:2]):
+        await source.copy_buffers([src], refs_for([dest], f"warm{i}-"), call)
+    # Record only the fence that finish issues after the write; prepare
+    # already synchronizes the same targets before it.
+    finish_fences = []
+    in_finish = False
+    synchronize = nixl._synchronize
+    handle_buffers = target.handle_buffers
+
+    def record(buffers):
+        if in_finish:
+            finish_fences.append(list(buffers))
+        synchronize(buffers)
+
+    async def handle(content):
+        nonlocal in_finish
+        in_finish = content[0] == "finish"
+        try:
+            return await handle_buffers(content)
+        finally:
+            in_finish = False
+
+    monkeypatch.setattr(nixl, "_synchronize", record)
+    monkeypatch.setattr(target, "handle_buffers", handle)
+    await source.copy_buffers([src], refs_for([targets[2]], "last-"), call)
+    # The cache still holds the earlier targets, but finish fences this copy.
+    assert len(target._buffers) == 3
+    assert len(finish_fences) == 1
+    assert len(finish_fences[0]) == 1 and finish_fences[0][0] is targets[2]
+    assert target._pending is None and target._pending_buffers == []
+
+
+async def test_accumulation_budgets_backing_allocations(peers, monkeypatch):
+    source, target, call = peers
+    monkeypatch.setattr(nixl, "_REGISTRATION_CACHE_BYTES", 64)
+    src = np.arange(4, dtype="u1")
+    owners = []
+    for i in range(6):
+        # Small views of separate 32-byte allocations, dropped after the copy.
+        owner = np.zeros(32, dtype="u1")
+        owners.append(weakref.ref(owner))
+        view = owner[:4]
+        await source.copy_buffers([src], refs_for([view], f"own{i}-"), call)
+        np.testing.assert_array_equal(src, view)
+        del owner, view
+    gc.collect()
+    alive = sum(ref() is not None for ref in owners)
+    # Registered ranges total 24 bytes, but the owners are 192 bytes: only
+    # those within the budget may stay alive.
+    assert 0 < alive * 32 <= nixl._REGISTRATION_CACHE_BYTES
+
+
+async def test_zero_copy_tensor_owners_are_not_accumulated(peers, monkeypatch):
+    torch = pytest.importorskip("torch")
+    source, target, call = peers
+    monkeypatch.setattr(nixl, "_REGISTRATION_CACHE_BYTES", 64)
+    src = np.arange(4, dtype="u1")
+    owners = []
+    for i in range(6):
+        # from_numpy exposes a 4-byte storage that keeps a 32-byte owner alive.
+        owner = np.zeros(32, dtype="u1")
+        owners.append(weakref.ref(owner))
+        tensor = torch.from_numpy(owner[:4])
+        await source.copy_buffers([src], refs_for([tensor], f"zc{i}-"), call)
+        np.testing.assert_array_equal(src, owner[:4])
+        del owner, tensor
+    gc.collect()
+    # The owner size is unknown, so each copy replaces the registration.
+    assert sum(ref() is not None for ref in owners) == 1
+
+
+def test_allocation_of_tensors():
+    torch = pytest.importorskip("torch")
+    owned = torch.zeros(64, dtype=torch.uint8)
+    key, size = nixl._allocation(owned[8:16])
+    assert size == 64 and key == nixl._allocation(owned)[0]
+    assert nixl._allocation(torch.from_numpy(np.zeros(64, dtype="u1"))) is None
+
+
+async def test_unknown_allocation_size_replaces_registration(peers):
+    source, target, call = peers
+    src = np.arange(8, dtype="u1")
+    first, second = np.zeros(8, dtype="u1"), np.zeros(8, dtype="u1")
+    await source.copy_buffers([src], refs_for([first], "known-"), call)
+    with mock.patch.object(nixl, "_allocation", return_value=None):
+        await source.copy_buffers([src], refs_for([second], "unknown-"), call)
+    assert target._buffers == [second]
+
+
+def test_allocation_follows_view_owners():
+    owner = np.zeros(64, dtype="u1")
+    key, size = nixl._allocation(memoryview(owner[8:16]))
+    assert size == 64
+    assert key == nixl._allocation(owner[32:])[0]
+    assert nixl._allocation(bytearray(16))[1] == 16
+    assert nixl._allocation(np.zeros((4, 4), dtype="u1").T)[1] == 16
+    assert nixl._allocation(object()) is None
+
+
+async def test_cache_limit_replaces_accumulated_regions(peers, monkeypatch):
+    source, target, call = peers
+    monkeypatch.setattr(nixl, "_REGISTRATION_CACHE_BYTES", 24)
+    a, b, c = (np.zeros(8, dtype="u1") for _ in range(3))
+    src = np.arange(16, dtype="u1")
+    for i, dest in enumerate((a, b, c)):
+        await source.copy_buffers([src[:8]], refs_for([dest], f"r{i}-"), call)
+    assert len(target._descriptions) == 3
+    d = np.zeros(16, dtype="u1")
+    await source.copy_buffers([src], refs_for([d], "big-"), call)
+    np.testing.assert_array_equal(src, d)
+    # The new batch no longer fits with the old ones: it replaces them.
+    assert target._descriptions == [nixl._describe_buffer(d)]
+    assert target._buffers == [d]
 
 
 async def test_replacement_and_cache_limit_release_memory(peers, monkeypatch):
