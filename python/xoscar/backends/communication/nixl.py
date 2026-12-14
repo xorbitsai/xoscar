@@ -86,6 +86,11 @@ def _allocation(buffer):
     if torch is not None and isinstance(buffer, torch.Tensor):
         try:
             storage = buffer.untyped_storage()
+            # Only storages from PyTorch's own allocator are resizable. A
+            # zero-copy wrapper (from_numpy, DLPack) exposes just the wrapped
+            # range while its owner, possibly much larger, stays alive.
+            if not storage.resizable():
+                return None
         except (AttributeError, RuntimeError):
             return None
         kind = "VRAM" if buffer.is_cuda else "DRAM"
@@ -96,6 +101,10 @@ def _allocation(buffer):
         if cupy is None or not isinstance(buffer, cupy.ndarray):
             return None
         memory = buffer.data.mem
+        # Unowned memory wraps an external allocation of unknown size.
+        unowned = getattr(cupy.cuda, "UnownedMemory", None)
+        if unowned is not None and isinstance(memory, unowned):
+            return None
         size = getattr(memory, "size", None)
         if not size:
             return None

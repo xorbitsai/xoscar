@@ -356,6 +356,33 @@ async def test_accumulation_budgets_backing_allocations(peers, monkeypatch):
     assert 0 < alive * 32 <= nixl._REGISTRATION_CACHE_BYTES
 
 
+async def test_zero_copy_tensor_owners_are_not_accumulated(peers, monkeypatch):
+    torch = pytest.importorskip("torch")
+    source, target, call = peers
+    monkeypatch.setattr(nixl, "_REGISTRATION_CACHE_BYTES", 64)
+    src = np.arange(4, dtype="u1")
+    owners = []
+    for i in range(6):
+        # from_numpy exposes a 4-byte storage that keeps a 32-byte owner alive.
+        owner = np.zeros(32, dtype="u1")
+        owners.append(weakref.ref(owner))
+        tensor = torch.from_numpy(owner[:4])
+        await source.copy_buffers([src], refs_for([tensor], f"zc{i}-"), call)
+        np.testing.assert_array_equal(src, owner[:4])
+        del owner, tensor
+    gc.collect()
+    # The owner size is unknown, so each copy replaces the registration.
+    assert sum(ref() is not None for ref in owners) == 1
+
+
+def test_allocation_of_tensors():
+    torch = pytest.importorskip("torch")
+    owned = torch.zeros(64, dtype=torch.uint8)
+    key, size = nixl._allocation(owned[8:16])
+    assert size == 64 and key == nixl._allocation(owned)[0]
+    assert nixl._allocation(torch.from_numpy(np.zeros(64, dtype="u1"))) is None
+
+
 async def test_unknown_allocation_size_replaces_registration(peers):
     source, target, call = peers
     src = np.arange(8, dtype="u1")
