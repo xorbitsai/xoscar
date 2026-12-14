@@ -3,6 +3,8 @@
 
 import asyncio
 import ctypes
+import gc
+import weakref
 from unittest import mock
 
 import numpy as np
@@ -304,14 +306,74 @@ async def test_finish_synchronizes_only_current_targets(peers, monkeypatch):
     src = np.arange(16, dtype="u1")
     for i, dest in enumerate(targets[:2]):
         await source.copy_buffers([src], refs_for([dest], f"warm{i}-"), call)
-    synchronized = []
-    monkeypatch.setattr(nixl, "_synchronize", lambda b: synchronized.append(list(b)))
+    # Record only the fence that finish issues after the write; prepare
+    # already synchronizes the same targets before it.
+    finish_fences = []
+    in_finish = False
+    synchronize = nixl._synchronize
+    handle_buffers = target.handle_buffers
+
+    def record(buffers):
+        if in_finish:
+            finish_fences.append(list(buffers))
+        synchronize(buffers)
+
+    async def handle(content):
+        nonlocal in_finish
+        in_finish = content[0] == "finish"
+        try:
+            return await handle_buffers(content)
+        finally:
+            in_finish = False
+
+    monkeypatch.setattr(nixl, "_synchronize", record)
+    monkeypatch.setattr(target, "handle_buffers", handle)
     await source.copy_buffers([src], refs_for([targets[2]], "last-"), call)
-    # The cache still holds the earlier targets, but finish fences this copy only.
+    # The cache still holds the earlier targets, but finish fences this copy.
     assert len(target._buffers) == 3
-    assert any(b[0] is targets[2] for b in synchronized if len(b) == 1)
-    assert not any(len(b) > 1 for b in synchronized)
+    assert len(finish_fences) == 1
+    assert len(finish_fences[0]) == 1 and finish_fences[0][0] is targets[2]
     assert target._pending is None and target._pending_buffers == []
+
+
+async def test_accumulation_budgets_backing_allocations(peers, monkeypatch):
+    source, target, call = peers
+    monkeypatch.setattr(nixl, "_REGISTRATION_CACHE_BYTES", 64)
+    src = np.arange(4, dtype="u1")
+    owners = []
+    for i in range(6):
+        # Small views of separate 32-byte allocations, dropped after the copy.
+        owner = np.zeros(32, dtype="u1")
+        owners.append(weakref.ref(owner))
+        view = owner[:4]
+        await source.copy_buffers([src], refs_for([view], f"own{i}-"), call)
+        np.testing.assert_array_equal(src, view)
+        del owner, view
+    gc.collect()
+    alive = sum(ref() is not None for ref in owners)
+    # Registered ranges total 24 bytes, but the owners are 192 bytes: only
+    # those within the budget may stay alive.
+    assert 0 < alive * 32 <= nixl._REGISTRATION_CACHE_BYTES
+
+
+async def test_unknown_allocation_size_replaces_registration(peers):
+    source, target, call = peers
+    src = np.arange(8, dtype="u1")
+    first, second = np.zeros(8, dtype="u1"), np.zeros(8, dtype="u1")
+    await source.copy_buffers([src], refs_for([first], "known-"), call)
+    with mock.patch.object(nixl, "_allocation", return_value=None):
+        await source.copy_buffers([src], refs_for([second], "unknown-"), call)
+    assert target._buffers == [second]
+
+
+def test_allocation_follows_view_owners():
+    owner = np.zeros(64, dtype="u1")
+    key, size = nixl._allocation(memoryview(owner[8:16]))
+    assert size == 64
+    assert key == nixl._allocation(owner[32:])[0]
+    assert nixl._allocation(bytearray(16))[1] == 16
+    assert nixl._allocation(np.zeros((4, 4), dtype="u1").T)[1] == 16
+    assert nixl._allocation(object()) is None
 
 
 async def test_cache_limit_replaces_accumulated_regions(peers, monkeypatch):

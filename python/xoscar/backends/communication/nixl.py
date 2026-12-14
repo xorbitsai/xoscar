@@ -31,9 +31,10 @@ from .socket import SocketChannel, SocketClient, SocketServer
 
 logger = logging.getLogger(__name__)
 
-# Registered regions accumulate per connection while their total byte size
-# fits this limit; a batch that does not fit replaces them. A batch larger than
-# the limit is registered for the duration of a single copy only.
+# Registered regions accumulate per connection while the allocations their
+# buffers keep alive fit this limit; a batch that does not fit, or whose
+# allocation sizes are unknown, replaces them. A batch larger than the limit
+# is registered for the duration of a single copy only.
 _REGISTRATION_CACHE_BYTES = 256 * 1024**2
 
 
@@ -73,6 +74,59 @@ def _describe_buffer(buffer, writable=False):
         raise ValueError("NIXL target buffer is read-only")
     array = np.frombuffer(view, dtype=np.uint8)
     return "DRAM", (array.ctypes.data, array.nbytes, 0)
+
+
+def _allocation(buffer):
+    """Return the key and byte size of the allocation a buffer keeps alive.
+
+    A view retains its whole backing allocation, which can be far larger than
+    the registered range. Returns None when the allocation cannot be measured.
+    """
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(buffer, torch.Tensor):
+        try:
+            storage = buffer.untyped_storage()
+        except (AttributeError, RuntimeError):
+            return None
+        kind = "VRAM" if buffer.is_cuda else "DRAM"
+        device = max(buffer.get_device(), 0)
+        return (kind, device, storage.data_ptr()), storage.nbytes()
+    if hasattr(buffer, "__cuda_array_interface__"):
+        cupy = sys.modules.get("cupy")
+        if cupy is None or not isinstance(buffer, cupy.ndarray):
+            return None
+        memory = buffer.data.mem
+        size = getattr(memory, "size", None)
+        if not size:
+            return None
+        return ("VRAM", buffer.device.id, memory.ptr), size
+    owner = buffer
+    while True:
+        if isinstance(owner, memoryview):
+            owner = owner.obj
+        elif isinstance(owner, np.ndarray) and owner.base is not None:
+            owner = owner.base
+        else:
+            break
+    try:
+        view = memoryview(owner)
+    except TypeError:
+        return None
+    if not view.c_contiguous:
+        return None
+    array = np.frombuffer(view, dtype=np.uint8)
+    return ("DRAM", 0, array.ctypes.data), array.nbytes
+
+
+def _retained_bytes(buffers):
+    allocations = {}
+    for buffer in buffers:
+        allocation = _allocation(buffer)
+        if allocation is None:
+            return None
+        key, size = allocation
+        allocations[key] = size
+    return sum(allocations.values())
 
 
 def _contains(region, item):
@@ -239,9 +293,17 @@ class NixlChannel(SocketChannel):
             # Keep earlier regions while they fit the cache. Peers that take
             # turns on one channel (e.g. tensor-parallel shards of one actor)
             # would otherwise invalidate each other's registration every copy.
+            # The budget counts whole backing allocations, not only the
+            # registered ranges: each retained view keeps its owner alive.
             merged = _merge_regions(list(self._descriptions) + used)
-            if sum(desc[1] for _, desc in merged) <= _REGISTRATION_CACHE_BYTES:
-                buffers = self._buffers + buffers
+            accumulated = self._buffers + buffers
+            retained = _retained_bytes(accumulated)
+            if (
+                retained is not None
+                and retained <= _REGISTRATION_CACHE_BYTES
+                and sum(desc[1] for _, desc in merged) <= _REGISTRATION_CACHE_BYTES
+            ):
+                buffers = accumulated
                 regions = merged
         self._deregister()
         self._buffers = buffers
