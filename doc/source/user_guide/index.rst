@@ -10,3 +10,4 @@ User Guide
    actor
    actor-pool
    nixl
+   collective
