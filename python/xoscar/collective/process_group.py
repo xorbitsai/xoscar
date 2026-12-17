@@ -26,7 +26,20 @@ from .common import (
     ReduceOpMappingGloo,
     TypeMappingGloo,
 )
-from .utils import convert_data_to_cp_array, convert_data_to_np_array
+from .utils import (
+    convert_data_to_cp_array,
+    is_noop,
+    validate_allgather,
+    validate_allgatherv,
+    validate_allreduce,
+    validate_alltoall,
+    validate_broadcast,
+    validate_gather,
+    validate_reduce,
+    validate_reduce_scatter,
+    validate_scatter,
+    validate_tag,
+)
 
 cupy = lazy_import("cupy")
 if cupy is not None:
@@ -127,6 +140,12 @@ class ProcessGroup(ABC):
         """Broadcast function"""
 
 
+def _xp_allgatherv_accepts_counts() -> bool:
+    """Whether the loaded gloo binding exposes the T17a ``counts`` argument."""
+    doc = getattr(xp.allgatherv, "__doc__", None) or ""
+    return "counts" in doc
+
+
 class ProcessGroupGloo(ProcessGroup):
     def __init__(
         self,
@@ -182,20 +201,26 @@ class ProcessGroupGloo(ProcessGroup):
         root: Optional[int] = 0,
         tag: Optional[int] = 0,
     ):
-        send_buf = convert_data_to_np_array(send_data)
-        recv_buf = convert_data_to_np_array(recv_data)
-        size = send_buf.size
-        dtype = send_buf.dtype
-        sendptr = send_buf.ctypes.data
-        recvptr = recv_buf.ctypes.data
-        gloo_type = TypeMappingGloo[dtype.type]
+        send_buf, recv_buf, reduce_op, root = validate_reduce(
+            send_data,
+            recv_data,
+            op=op,
+            root=root,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        tag = validate_tag(tag, op="reduce", backend="gloo")
+        if is_noop(send_buf, recv_buf):
+            return
+        gloo_type = TypeMappingGloo[send_buf.dtype.type]
         xp.reduce(
             self._context,
-            sendptr,
-            recvptr,
-            size,
+            send_buf.ptr,
+            recv_buf.ptr if recv_buf is not None else 0,
+            send_buf.size,
             gloo_type,
-            ReduceOpMappingGloo[op],
+            ReduceOpMappingGloo[reduce_op],
             root,
             tag,
         )
@@ -208,22 +233,28 @@ class ProcessGroupGloo(ProcessGroup):
         algorithm: AllReduceAlgorithm = AllReduceAlgorithm.RING,
         tag: Optional[int] = 0,
     ):
-        send_buf = convert_data_to_np_array(send_data)
-        recv_buf = convert_data_to_np_array(recv_data)
-        size = send_buf.size
-        dtype = send_buf.dtype
-        sendptr = send_buf.ctypes.data
-        recvptr = recv_buf.ctypes.data
-        gloo_type = TypeMappingGloo[dtype.type]
+        send_buf, recv_buf, reduce_op, algorithm = validate_allreduce(
+            send_data,
+            recv_data,
+            op=op,
+            algorithm=algorithm,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        tag = validate_tag(tag, op="allreduce", backend="gloo")
+        if is_noop(send_buf, recv_buf):
+            return
+        gloo_type = TypeMappingGloo[send_buf.dtype.type]
         xp.allreduce(
             self._context,
-            sendptr,
-            recvptr,
-            size,
+            send_buf.ptr,
+            recv_buf.ptr,
+            send_buf.size,
             gloo_type,
-            ReduceOpMappingGloo[op],
+            ReduceOpMappingGloo[reduce_op],
             AllReduceAlgorithmMappingGloo[algorithm],
-            tag,  # type: ignore
+            tag,
         )
 
     def gather(
@@ -233,40 +264,75 @@ class ProcessGroupGloo(ProcessGroup):
         root: Optional[int] = 0,
         tag: Optional[int] = 0,
     ):
-        send_buf = convert_data_to_np_array(send_data)
-        recv_buf = convert_data_to_np_array(recv_data)
-        size = send_buf.size
-        dtype = send_buf.dtype
-        sendptr = send_buf.ctypes.data
-        recvptr = recv_buf.ctypes.data
-        gloo_type = TypeMappingGloo[dtype.type]
-        xp.gather(self._context, sendptr, recvptr, size, gloo_type, root, tag)
+        send_buf, recv_buf, root = validate_gather(
+            send_data,
+            recv_data,
+            root=root,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        tag = validate_tag(tag, op="gather", backend="gloo")
+        if is_noop(send_buf, recv_buf):
+            return
+        gloo_type = TypeMappingGloo[send_buf.dtype.type]
+        xp.gather(
+            self._context,
+            send_buf.ptr,
+            recv_buf.ptr if recv_buf is not None else 0,
+            send_buf.size,
+            gloo_type,
+            root,
+            tag,
+        )
 
     def allgather(self, send_data: Any, recv_data: Any, tag: Optional[int] = 0):
-        send_buf = convert_data_to_np_array(send_data)
-        recv_buf = convert_data_to_np_array(recv_data)
-        size = send_buf.size
-        dtype = send_buf.dtype
-        sendptr = send_buf.ctypes.data
-        recvptr = recv_buf.ctypes.data
-        gloo_type = TypeMappingGloo[dtype.type]
-        xp.allgather(self._context, sendptr, recvptr, size, gloo_type, tag)
+        send_buf, recv_buf = validate_allgather(
+            send_data,
+            recv_data,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        tag = validate_tag(tag, op="allgather", backend="gloo")
+        if is_noop(send_buf, recv_buf):
+            return
+        gloo_type = TypeMappingGloo[send_buf.dtype.type]
+        xp.allgather(
+            self._context, send_buf.ptr, recv_buf.ptr, send_buf.size, gloo_type, tag
+        )
 
     def scatter(
         self,
-        send_data: List[Any],
+        send_data: Optional[List[Any]],
         recv_data: Any,
         root: Optional[int] = 0,
         tag: Optional[int] = 0,
     ):
-        send_bufs = [convert_data_to_np_array(d) for d in send_data]
-        recv_buf = convert_data_to_np_array(recv_data)
-        size = sum([d.size for d in send_bufs])
-        dtype = recv_buf.dtype
-        sendptrs = [d.ctypes.data for d in send_bufs]
-        recvptr = recv_buf.ctypes.data
-        gloo_type = TypeMappingGloo[dtype.type]
-        xp.scatter(self._context, sendptrs, recvptr, size, gloo_type, root, tag)  # type: ignore
+        send_plan, recv_buf, root = validate_scatter(
+            send_data,
+            recv_data,
+            root=root,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        tag = validate_tag(tag, op="scatter", backend="gloo")
+        if is_noop(recv_buf, *(send_plan or ())):
+            return
+        sendptrs = [buf.ptr for buf in send_plan] if send_plan is not None else []
+        gloo_type = TypeMappingGloo[recv_buf.dtype.type]
+        # T01: Gloo scatter takes the number of elements per slice, not the
+        # sum over all slices. Every slice on root has recv_buf.size elements.
+        xp.scatter(
+            self._context,
+            sendptrs,
+            recv_buf.ptr,
+            recv_buf.size,
+            gloo_type,
+            root,
+            tag,
+        )
 
     def reduce_scatter(
         self,
@@ -274,33 +340,52 @@ class ProcessGroupGloo(ProcessGroup):
         recv_data: Any,
         recv_elems: List[int],
         op: CollectiveReduceOp = CollectiveReduceOp.SUM,
+        *,
+        inplace: bool = False,
     ):  # pragma: no cover
-        send_buf = convert_data_to_np_array(send_data)
-        recv_buf = convert_data_to_np_array(recv_data)
-        sendptr = send_buf.ctypes.data
-        recvptr = recv_buf.ctypes.data
-        size = send_buf.size
-        dtype = send_buf.dtype
-        gloo_type = TypeMappingGloo[dtype.type]
+        send_buf, recv_buf, counts, reduce_op = validate_reduce_scatter(
+            send_data,
+            recv_data,
+            recv_elems,
+            op=op,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+            inplace=inplace,
+        )
+        if is_noop(send_buf, recv_buf):
+            return
+        gloo_type = TypeMappingGloo[send_buf.dtype.type]
+        # ``inplace=True`` requires recv to be the rank's slice of send
+        # (validated above).  The baseline binding copies the input, so the
+        # result is still correct for that slice; the T08 binding/workspace
+        # path (async-agent) can pass the native ``inplace`` flag to avoid the
+        # copy without changing this Python contract.
         xp.reduce_scatter(
             self._context,
-            sendptr,
-            recvptr,
-            size,
-            recv_elems,
+            send_buf.ptr,
+            recv_buf.ptr,
+            send_buf.size,
+            list(counts),
             gloo_type,
-            ReduceOpMappingGloo[op],
+            ReduceOpMappingGloo[reduce_op],
         )
 
     def alltoall(self, send_data: Any, recv_data: Any, tag: Optional[int] = 0):
-        send_buf = convert_data_to_np_array(send_data)
-        recv_buf = convert_data_to_np_array(recv_data)
-        size = send_buf.size
-        dtype = send_buf.dtype
-        sendptr = send_buf.ctypes.data
-        recvptr = recv_buf.ctypes.data
-        gloo_type = TypeMappingGloo[dtype.type]
-        xp.all_to_all(self._context, sendptr, recvptr, size, gloo_type, tag)
+        send_buf, recv_buf = validate_alltoall(
+            send_data,
+            recv_data,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        tag = validate_tag(tag, op="alltoall", backend="gloo")
+        if is_noop(send_buf, recv_buf):
+            return
+        gloo_type = TypeMappingGloo[send_buf.dtype.type]
+        xp.all_to_all(
+            self._context, send_buf.ptr, recv_buf.ptr, send_buf.size, gloo_type, tag
+        )
 
     def broadcast(
         self,
@@ -309,25 +394,82 @@ class ProcessGroupGloo(ProcessGroup):
         root: Optional[int] = 0,
         tag: Optional[int] = 0,
     ):
-        if send_data is not None:
-            send_buf = convert_data_to_np_array(send_data)
-            sendptr = send_buf.ctypes.data
-        else:
-            sendptr = None
-        recv_buf = convert_data_to_np_array(recv_data)
-        size = recv_buf.size
-        dtype = recv_buf.dtype
-        recvptr = recv_buf.ctypes.data
-        gloo_type = TypeMappingGloo[dtype.type]
+        send_buf, recv_buf, root = validate_broadcast(
+            send_data,
+            recv_data,
+            root=root,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        tag = validate_tag(tag, op="broadcast", backend="gloo")
+        if is_noop(send_buf, recv_buf):
+            return
+        gloo_type = TypeMappingGloo[recv_buf.dtype.type]
+        sendptr = send_buf.ptr if send_buf is not None else recv_buf.ptr
         xp.broadcast(
             self._context,
-            recvptr if sendptr is None else sendptr,
-            recvptr,
-            size,
+            sendptr,
+            recv_buf.ptr,
+            recv_buf.size,
             gloo_type,
             root,
             tag,
         )
+
+    def allgatherv(
+        self,
+        send_data: Any,
+        recv_data: Any,
+        counts: List[int],
+        tag: Optional[int] = 0,
+    ):
+        """Low-level variable-length allgather (not a top-level public API).
+
+        ``counts[i]`` is the number of elements contributed by group rank
+        ``i``; the local send buffer holds ``counts[group_rank]`` elements and
+        the receive buffer holds ``sum(counts)`` elements (concatenated in
+        group-rank order).  All ranks must pass identical ``counts``.
+        """
+        send_buf, recv_buf, counts = validate_allgatherv(
+            send_data,
+            recv_data,
+            counts,
+            backend="gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        tag = validate_tag(tag, op="allgatherv", backend="gloo")
+        if is_noop(send_buf, recv_buf):
+            return
+        gloo_type = TypeMappingGloo[send_buf.dtype.type]
+        if _xp_allgatherv_accepts_counts():
+            xp.allgatherv(
+                self._context,
+                send_buf.ptr,
+                recv_buf.ptr,
+                send_buf.size,
+                gloo_type,
+                tag,
+                counts=list(counts),
+            )
+        elif len(set(counts)) <= 1:
+            # Compatibility with the pre-T17a binding, which only supports
+            # equal per-rank counts through the scalar ``size`` argument.
+            xp.allgatherv(
+                self._context,
+                send_buf.ptr,
+                recv_buf.ptr,
+                send_buf.size,
+                gloo_type,
+                tag,
+            )
+        else:
+            raise NotImplementedError(
+                "allgatherv: unequal counts require a gloo binding with counts "
+                "support (T17a); the loaded binding only accepts equal per-rank "
+                f"sizes (counts={list(counts)})"
+            )
 
 
 class ProcessGroupNCCL(ProcessGroup):
