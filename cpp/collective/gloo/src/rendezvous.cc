@@ -44,10 +44,27 @@ void def_rendezvous_module(pybind11::module &m) {
              pybind11::arg("rank") = nullptr,
              pybind11::arg("size") = nullptr,
              pybind11::arg("base") = 2)
-        .def("connectFullMesh",
-             &gloo::rendezvous::Context::connectFullMesh,
-             pybind11::arg("store").none(false),
-             pybind11::arg("dev").none(false));
+        .def(
+            "connectFullMesh",
+            [](gloo::rendezvous::Context &self,
+               std::shared_ptr<gloo::rendezvous::Store> store,
+               std::shared_ptr<gloo::transport::Device> dev,
+               bool release_gil) {
+                if (release_gil) {
+                    // Only safe when the store is purely native (for example
+                    // TCPStore / PrefixStore over TCPStore). CustomStore calls
+                    // back into Python from set/get/wait, so its callers must
+                    // leave release_gil at its default (False).
+                    pybind11::gil_scoped_release release;
+                    self.connectFullMesh(store, dev);
+                } else {
+                    self.connectFullMesh(store, dev);
+                }
+            },
+            pybind11::arg("store").none(false),
+            pybind11::arg("dev").none(false),
+            pybind11::kw_only(),
+            pybind11::arg("release_gil") = false);
 
     pybind11::class_<gloo::rendezvous::Store,
                      std::shared_ptr<gloo::rendezvous::Store>>(rendezvous,
@@ -67,16 +84,56 @@ void def_rendezvous_module(pybind11::module &m) {
     pybind11::class_<TCPStore,
                      gloo::rendezvous::Store,
                      std::shared_ptr<TCPStore>>(rendezvous, "TCPStore")
-        .def(pybind11::init<std::string, const TCPStoreOptions &>())
+        .def(pybind11::init<std::string, const TCPStoreOptions &>(),
+             pybind11::arg("host"),
+             pybind11::arg("opts"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait",
              pybind11::overload_cast<const std::vector<std::string> &>(
-                 &TCPStore::wait))
+                 &TCPStore::wait),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait",
              pybind11::overload_cast<const std::vector<std::string> &,
                                      const std::chrono::milliseconds &>(
-                 &TCPStore::wait))
+                 &TCPStore::wait),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("set", &TCPStore::set)
-        .def("get", &TCPStore::get);
+        .def("get", &TCPStore::get)
+        // Raw bytes round-trip helpers backed by setTCP/getTCP/deleteKey.
+        // The old set/get helpers (list-of-char payloads) are kept for
+        // backwards compatibility.
+        .def(
+            "set_bytes",
+            [](TCPStore &self,
+               const std::string &key,
+               const pybind11::bytes &value) {
+                std::string raw = value;
+                std::vector<uint8_t> bytes(raw.begin(), raw.end());
+                pybind11::gil_scoped_release release;
+                self.setTCP(key, bytes);
+            },
+            pybind11::arg("key"),
+            pybind11::arg("value"))
+        .def(
+            "get_bytes",
+            [](TCPStore &self, const std::string &key) {
+                std::vector<uint8_t> value;
+                {
+                    pybind11::gil_scoped_release release;
+                    value = self.getTCP(key);
+                }
+                return pybind11::bytes(
+                    reinterpret_cast<const char *>(value.data()),
+                    value.size());
+            },
+            pybind11::arg("key"))
+        .def(
+            "delete_key",
+            [](TCPStore &self, const std::string &key) {
+                pybind11::gil_scoped_release release;
+                return self.deleteKey(key);
+            },
+            pybind11::arg("key"));
 
     pybind11::class_<gloo::rendezvous::FileStore,
                      gloo::rendezvous::Store,

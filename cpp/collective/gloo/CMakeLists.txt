@@ -16,6 +16,7 @@ add_library(
   include/collective.h
   include/rendezvous.h
   include/transport.h
+  include/workspace.h
   include/config.h
   src/allgather.cc
   src/allreduce.cc
@@ -29,4 +30,5 @@ add_library(
   src/scatter.cc
   src/send.cc
   src/transport.cc
+  src/workspace.cc
   src/all_to_all.cc)

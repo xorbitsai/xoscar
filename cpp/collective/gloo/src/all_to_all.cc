@@ -19,12 +19,25 @@ limitations under the License. */
 
 namespace xoscar {
 
+namespace {
+
 template <typename T>
 void all_to_all(const std::shared_ptr<gloo::Context> &context,
                 intptr_t sendbuf,
                 intptr_t recvbuf,
                 size_t size,
                 uint32_t tag) {
+    detail::checkedElementBytes(size, sizeof(T), "all_to_all");
+    if (size % static_cast<size_t>(context->size) != 0) {
+        throw std::invalid_argument(
+            "all_to_all: size must be divisible by the group size; got size="
+            + std::to_string(size) + ", group size="
+            + std::to_string(context->size));
+    }
+    if (size == 0) {
+        return;
+    }
+
     T *input_ptr = reinterpret_cast<T *>(sendbuf);
     T *output_ptr = reinterpret_cast<T *>(recvbuf);
 
@@ -37,43 +50,19 @@ void all_to_all(const std::shared_ptr<gloo::Context> &context,
     gloo::alltoall(opts_);
 }
 
+}  // namespace
+
 void all_to_all_wrapper(const std::shared_ptr<gloo::Context> &context,
                         intptr_t sendbuf,
                         intptr_t recvbuf,
                         size_t size,
                         glooDataType_t datatype,
                         uint32_t tag) {
-    switch (datatype) {
-        case glooDataType_t::glooInt8:
-            all_to_all<int8_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint8:
-            all_to_all<uint8_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooInt32:
-            all_to_all<int32_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint32:
-            all_to_all<uint32_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooInt64:
-            all_to_all<int64_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint64:
-            all_to_all<uint64_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat16:
-            all_to_all<gloo::float16>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat32:
-            all_to_all<float_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat64:
-            all_to_all<double_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        default:
-            throw std::runtime_error("Unhandled dataType");
-    }
+    detail::requireContext(context, "all_to_all");
+    dispatchDataType(datatype, [&](auto type_tag) {
+        using T = decltype(type_tag);
+        all_to_all<T>(context, sendbuf, recvbuf, size, tag);
+    });
 }
 
 }  // namespace xoscar
