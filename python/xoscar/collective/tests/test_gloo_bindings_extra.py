@@ -12,7 +12,10 @@ The GIL-release tests live in ``test_gloo_gil.py``.
 
 import multiprocessing as mp
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import numpy as np
 import pytest
@@ -1396,3 +1399,148 @@ def test_scatter_binding_validation_errors():
         match="scatter: root rank 0 requires exactly one send buffer per group rank",
     ):
         xp.scatter(ctx, None, bp, 2, gt, 0, 0)
+
+
+# ---------------------------------------------------------------------------
+# T03 / T17e: TCPStore raw bytes helpers and GIL release for blocking calls
+# ---------------------------------------------------------------------------
+
+
+def _tcp_store_options(port, *, server, num_workers, timeout=10):
+    options = xp.rendezvous.TCPStoreOptions()
+    options.port = port
+    options.isServer = server
+    options.numWorkers = num_workers
+    options.timeout = timedelta(seconds=timeout)
+    return options
+
+
+def test_tcp_store_bytes_roundtrip_and_delete(unused_tcp_port):
+    options = _tcp_store_options(unused_tcp_port, server=True, num_workers=1)
+    store = xp.rendezvous.TCPStore("127.0.0.1", options)
+    payload = b"\x00\x01\xffhello\x00world\x80"
+    store.set_bytes("raw/key", payload)
+    assert store.get_bytes("raw/key") == payload
+    store.set_bytes("empty", b"")
+    assert store.get_bytes("empty") == b""
+    assert store.delete_key("raw/key") is True
+    assert store.delete_key("raw/key") is False
+    # Legacy list-of-char helpers still work next to the bytes API.
+    store.set("legacy", list("value"))
+    assert store.get("legacy") == list("value")
+
+
+def _tcp_store_gil_worker(rank, port, operation, ready, go, done):
+    if rank == 0:
+        options = _tcp_store_options(port, server=True, num_workers=2)
+        store = xp.rendezvous.TCPStore("127.0.0.1", options)
+        assert ready.wait(10), "client did not connect"
+        entered = threading.Event()
+        result = {}
+
+        def blocking_call():
+            entered.set()
+            if operation == "get_bytes":
+                result["value"] = store.get_bytes("delayed")
+            else:
+                store.wait(["delayed"], timedelta(seconds=10))
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(blocking_call)
+            assert entered.wait(10), "worker thread did not start"
+            assert not future.done()
+            # Only reachable while the worker thread is blocked in the native
+            # TCPStore call with the GIL released.
+            go.set()
+            future.result(timeout=20)
+        if operation == "get_bytes":
+            assert result["value"] == b"\x00payload\xff"
+        done.set()
+    else:
+        options = _tcp_store_options(port, server=False, num_workers=2)
+        store = xp.rendezvous.TCPStore("127.0.0.1", options)
+        ready.set()
+        assert go.wait(10), "rank 0 main thread did not signal while blocked"
+        store.set_bytes("delayed", b"\x00payload\xff")
+        assert done.wait(15), "rank 0 did not finish reading the delayed key"
+
+
+@pytest.mark.parametrize("operation", ["get_bytes", "wait"])
+def test_tcp_store_blocking_ops_release_gil(operation, unused_tcp_port):
+    ctx = mp.get_context("spawn")
+    ready = ctx.Event()
+    go = ctx.Event()
+    done = ctx.Event()
+    processes = [
+        ctx.Process(
+            target=_tcp_store_gil_worker,
+            args=(rank, unused_tcp_port, operation, ready, go, done),
+        )
+        for rank in range(2)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        deadline = time.monotonic() + 50
+        for process in processes:
+            process.join(max(0.05, deadline - time.monotonic()))
+        codes = [process.exitcode for process in processes]
+        assert codes == [0, 0], f"rank exit codes: {codes}"
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+
+
+def _tcp_store_ctor_worker(rank, port, go, done):
+    if rank == 0:
+        started = threading.Event()
+
+        def helper():
+            assert started.wait(10)
+            go.set()
+
+        helper_thread = threading.Thread(target=helper, daemon=True)
+        helper_thread.start()
+        started.set()
+        options = _tcp_store_options(port, server=True, num_workers=2)
+        # The server constructor waits for the second worker; the helper thread
+        # above can only release the worker if the GIL is released by the ctor.
+        store = xp.rendezvous.TCPStore("127.0.0.1", options)
+        assert go.is_set(), "helper thread could not run during TCPStore ctor"
+        helper_thread.join(5)
+        store.set_bytes("server-key", b"ok")
+        assert store.get_bytes("server-key") == b"ok"
+        done.set()
+    else:
+        assert go.wait(15), "server ctor blocked the GIL; worker never got go"
+        options = _tcp_store_options(port, server=False, num_workers=2)
+        store = xp.rendezvous.TCPStore("127.0.0.1", options)
+        assert store.get_bytes("server-key") == b"ok"
+        assert done.wait(15)
+
+
+def test_tcp_store_ctor_releases_gil(unused_tcp_port):
+    ctx = mp.get_context("spawn")
+    go = ctx.Event()
+    done = ctx.Event()
+    processes = [
+        ctx.Process(
+            target=_tcp_store_ctor_worker, args=(rank, unused_tcp_port, go, done)
+        )
+        for rank in range(2)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        deadline = time.monotonic() + 50
+        for process in processes:
+            process.join(max(0.05, deadline - time.monotonic()))
+        codes = [process.exitcode for process in processes]
+        assert codes == [0, 0], f"rank exit codes: {codes}"
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
