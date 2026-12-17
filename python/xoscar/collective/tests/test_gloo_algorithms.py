@@ -18,7 +18,9 @@ context), picks a dynamic TCP port, builds a ``ProcessGroupGloo`` through the
 public options (TCPStore backed) and checks exit codes, results and deadlines.
 Runs on Windows (libuv) and WSL/Linux (tcp).
 """
+import asyncio
 import multiprocessing as mp
+import os
 import socket
 import time
 import traceback
@@ -26,7 +28,17 @@ import traceback
 import numpy as np
 import pytest
 
+from ... import Actor, create_actor_pool, get_pool_config
+from ...context import get_context
 from ...utils import is_linux
+from ..common import (
+    RANK_ADDRESS_ENV_KEY,
+    RENDEZVOUS_MASTER_IP_ENV_KEY,
+    RENDEZVOUS_MASTER_PORT_ENV_KEY,
+    AllReduceAlgorithm,
+    CollectiveReduceOp,
+)
+from ..core import allreduce, init_process_group
 
 SUPPORTED_DTYPES = [
     np.int8,
@@ -219,7 +231,7 @@ def _allreduce_worker(rank, world_size, port, queue):
 
 
 @pytest.mark.parametrize("world_size", [2, 3, 4])
-def test_gloo_allreduce_ring_bcubc_unspecified(world_size):
+def test_gloo_allreduce_ring_bcube_unspecified(world_size):
     _run_workers(_allreduce_worker, world_size)
 
 
@@ -423,3 +435,71 @@ def _local_validation_worker(rank, world_size, port, queue):
 
 def test_gloo_invalid_inputs_do_not_reach_native_or_hang():
     _run_workers(_local_validation_worker, 2)
+
+
+# ---------------------------------------------------------------------------
+# T07: public async API end-to-end through RankActor (default RING / BCUBE)
+# ---------------------------------------------------------------------------
+
+
+class _AllreduceAlgorithmActor(Actor):
+    """Worker actor that drives the public async allreduce API."""
+
+    def __init__(self, rank, world):
+        self._rank = rank
+        self._world = world
+
+    async def init_group(self):
+        os.environ[RANK_ADDRESS_ENV_KEY] = self.address
+        await init_process_group(self._rank, self._world)
+
+    async def run_default(self, algorithm_value):
+        send = np.full(4, self._rank + 1, dtype=np.int32)
+        recv = np.zeros(4, dtype=np.int32)
+        await allreduce(
+            send,
+            recv,
+            algorithm=AllReduceAlgorithm(int(algorithm_value)),
+            tag=7,
+        )
+        expected = self._world * (self._world + 1) // 2
+        np.testing.assert_array_equal(recv, np.full(4, expected, dtype=np.int32))
+        # Old six-positional call: (send, recv, op, tag, group_name, stream).
+        send2 = np.full(3, self._rank + 1, dtype=np.int32)
+        recv2 = np.zeros(3, dtype=np.int32)
+        await allreduce(send2, recv2, CollectiveReduceOp.SUM, 11, "default", None)
+        np.testing.assert_array_equal(recv2, np.full(3, expected, dtype=np.int32))
+        return recv.tolist()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not is_linux(),
+    reason="actor-pool public API test follows baseline @require_unix (test_core); "
+    "Windows actor path is tests-bench T19",
+)
+async def test_public_allreduce_algorithm_through_rank_actors():
+    port = _free_port()
+    env = {
+        RENDEZVOUS_MASTER_IP_ENV_KEY: "127.0.0.1",
+        RENDEZVOUS_MASTER_PORT_ENV_KEY: str(port),
+    }
+    pool = await create_actor_pool(
+        "127.0.0.1", n_process=2, envs=[dict(env), dict(env)]
+    )
+    async with pool:
+        config = (await get_pool_config(pool.external_address)).as_dict()
+        addrs = [a for a in config["mapping"].keys() if a != pool.external_address]
+        ctx = get_context()
+        r0 = await ctx.create_actor(_AllreduceAlgorithmActor, 0, 2, address=addrs[0])
+        r1 = await ctx.create_actor(_AllreduceAlgorithmActor, 1, 2, address=addrs[1])
+        await asyncio.gather(r0.init_group(), r1.init_group())
+        for algorithm in (AllReduceAlgorithm.RING, AllReduceAlgorithm.BCUBE):
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    r0.run_default(int(algorithm)),
+                    r1.run_default(int(algorithm)),
+                ),
+                timeout=90,
+            )
+            assert results == [[3, 3, 3, 3], [3, 3, 3, 3]]
