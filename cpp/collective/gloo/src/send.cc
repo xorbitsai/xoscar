@@ -17,16 +17,25 @@ limitations under the License. */
 #include <iostream>
 namespace xoscar {
 
+namespace {
+
 template <typename T>
 void send(const std::shared_ptr<gloo::Context> &context,
           intptr_t sendbuf,
           size_t size,
           int peer,
           uint32_t tag) {
+    if (peer < 0 || peer >= context->size) {
+        throw std::invalid_argument(
+            "send: peer must be a group-local rank in [0, "
+            + std::to_string(context->size) + "), got "
+            + std::to_string(peer));
+    }
     if (context->rank == peer)
         throw std::runtime_error(
             "peer equals to current rank. Please specify other peer values.");
 
+    detail::checkedElementBytes(size, sizeof(T), "send");
     auto inputBuffer = context->createUnboundBuffer(
         reinterpret_cast<T *>(sendbuf), size * sizeof(T));
 
@@ -37,42 +46,18 @@ void send(const std::shared_ptr<gloo::Context> &context,
     inputBuffer->waitSend(context->getTimeout());
 }
 
+}  // namespace
+
 void send_wrapper(const std::shared_ptr<gloo::Context> &context,
                   intptr_t sendbuf,
                   size_t size,
                   glooDataType_t datatype,
                   int peer,
                   uint32_t tag) {
-    switch (datatype) {
-        case glooDataType_t::glooInt8:
-            send<int8_t>(context, sendbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooUint8:
-            send<uint8_t>(context, sendbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooInt32:
-            send<int32_t>(context, sendbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooUint32:
-            send<uint32_t>(context, sendbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooInt64:
-            send<int64_t>(context, sendbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooUint64:
-            send<uint64_t>(context, sendbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooFloat16:
-            send<gloo::float16>(context, sendbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooFloat32:
-            send<float_t>(context, sendbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooFloat64:
-            send<double_t>(context, sendbuf, size, peer, tag);
-            break;
-        default:
-            throw std::runtime_error("Unhandled dataType");
-    }
+    detail::requireContext(context, "send");
+    dispatchDataType(datatype, [&](auto type_tag) {
+        using T = decltype(type_tag);
+        send<T>(context, sendbuf, size, peer, tag);
+    });
 }
 }  // namespace xoscar

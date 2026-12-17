@@ -254,18 +254,61 @@ class ProcessGroupGloo(ProcessGroup):
 
     def scatter(
         self,
-        send_data: List[Any],
+        send_data: Optional[List[Any]],
         recv_data: Any,
         root: Optional[int] = 0,
         tag: Optional[int] = 0,
     ):
-        send_bufs = [convert_data_to_np_array(d) for d in send_data]
+        """Scatter one slice to every rank of the group.
+
+        ``size`` passed to the native binding is the number of elements per
+        slice, i.e. ``recv_buf.size`` on every rank (never the sum of the
+        slices).
+
+        On the root rank ``send_data`` must be a sequence of exactly
+        ``world_size`` buffers; every slice must have the same number of
+        elements and dtype as ``recv_data``. On non-root ranks ``send_data``
+        is ignored completely: ``None``, an empty list and the legacy
+        placeholder list are all accepted and never dereferenced.
+        """
         recv_buf = convert_data_to_np_array(recv_data)
-        size = sum([d.size for d in send_bufs])
+        size = recv_buf.size
         dtype = recv_buf.dtype
-        sendptrs = [d.ctypes.data for d in send_bufs]
         recvptr = recv_buf.ctypes.data
         gloo_type = TypeMappingGloo[dtype.type]
+
+        if self.rank == root:
+            if send_data is None:
+                raise ValueError(
+                    f"scatter: root rank {root} requires send_data with exactly "
+                    f"{self.world_size} slices (one per group rank), got None"
+                )
+            send_list = list(send_data)
+            if len(send_list) != self.world_size:
+                raise ValueError(
+                    f"scatter: root rank {root} requires exactly "
+                    f"{self.world_size} send slices (one per group rank), "
+                    f"got {len(send_list)}"
+                )
+            send_bufs = [convert_data_to_np_array(d) for d in send_list]
+            for i, buf in enumerate(send_bufs):
+                if buf.size != size:
+                    raise ValueError(
+                        f"scatter: send slice {i} has {buf.size} elements, "
+                        f"expected {size} (recv_data has {size} elements per "
+                        f"slice)"
+                    )
+                if buf.dtype != dtype:
+                    raise TypeError(
+                        f"scatter: send slice {i} has dtype {buf.dtype}, "
+                        f"expected {dtype} (same as recv_data)"
+                    )
+            sendptrs = [buf.ctypes.data for buf in send_bufs]
+        else:
+            # Non-root send data is unused. Do not inspect, convert or
+            # validate it, and hand the native binding an empty pointer list.
+            sendptrs = []
+
         xp.scatter(self._context, sendptrs, recvptr, size, gloo_type, root, tag)  # type: ignore
 
     def reduce_scatter(

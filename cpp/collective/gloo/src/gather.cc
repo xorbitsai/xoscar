@@ -17,6 +17,8 @@ limitations under the License. */
 
 namespace xoscar {
 
+namespace {
+
 template <typename T>
 void gather(const std::shared_ptr<gloo::Context> &context,
             intptr_t sendbuf,
@@ -24,6 +26,14 @@ void gather(const std::shared_ptr<gloo::Context> &context,
             size_t size,
             int root,
             uint32_t tag) {
+    const size_t total = detail::checkedMul(
+        size, static_cast<size_t>(context->size),
+        "gather: size * group size");
+    detail::checkedElementBytes(total, sizeof(T), "gather");
+    if (size == 0) {
+        return;
+    }
+
     // Configure GatherOptions struct
     gloo::GatherOptions opts_(context);
 
@@ -32,13 +42,15 @@ void gather(const std::shared_ptr<gloo::Context> &context,
 
     if (root == context->rank) {
         T *output_ptr = reinterpret_cast<T *>(recvbuf);
-        opts_.setOutput(output_ptr, context->size * size);
+        opts_.setOutput(output_ptr, total);
     }
     opts_.setRoot(root);
     opts_.setTag(tag);
 
     gloo::gather(opts_);
 }
+
+}  // namespace
 
 void gather_wrapper(const std::shared_ptr<gloo::Context> &context,
                     intptr_t sendbuf,
@@ -47,36 +59,12 @@ void gather_wrapper(const std::shared_ptr<gloo::Context> &context,
                     glooDataType_t datatype,
                     int root,
                     uint32_t tag) {
-    switch (datatype) {
-        case glooDataType_t::glooInt8:
-            gather<int8_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooUint8:
-            gather<uint8_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooInt32:
-            gather<int32_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooUint32:
-            gather<uint32_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooInt64:
-            gather<int64_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooUint64:
-            gather<uint64_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooFloat16:
-            gather<gloo::float16>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooFloat32:
-            gather<float_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooFloat64:
-            gather<double_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        default:
-            throw std::runtime_error("Unhandled dataType");
-    }
+    detail::requireContext(context, "gather");
+    detail::checkRoot(root, context->size, "gather");
+    dispatchDataType(datatype, [&](auto type_tag) {
+        using T = decltype(type_tag);
+        gather<T>(context, sendbuf, recvbuf, size, root, tag);
+    });
 }
+
 }  // namespace xoscar

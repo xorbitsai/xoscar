@@ -17,28 +17,63 @@ limitations under the License. */
 
 namespace xoscar {
 
+namespace {
+
 template <typename T>
 void scatter(const std::shared_ptr<gloo::Context> &context,
-             std::vector<intptr_t> sendbuf,
+             const std::vector<intptr_t> &sendbuf,
              intptr_t recvbuf,
              size_t size,
              int root,
              uint32_t tag) {
+    const bool is_root = context->rank == root;
+
+    // `size` is the number of elements in EACH slice (the recv buffer length)
+    // on every rank. Gloo's ScatterOptions applies this same per-slice count
+    // to every input pointer and to the output buffer.
+    detail::checkedElementBytes(size, sizeof(T), "scatter");
+    if (is_root
+        && sendbuf.size() != static_cast<size_t>(context->size)) {
+        throw std::invalid_argument(
+            "scatter: root rank " + std::to_string(root)
+            + " requires exactly one send buffer per group rank (expected "
+            + std::to_string(context->size) + " slices, got "
+            + std::to_string(sendbuf.size()) + ")");
+    }
+    if (size == 0) {
+        return;
+    }
+    if (recvbuf == 0) {
+        throw std::invalid_argument(
+            "scatter: recvbuf must not be null when size > 0");
+    }
+
     std::vector<T *> input_ptr;
-    for (size_t i = 0; i < sendbuf.size(); ++i)
-        input_ptr.emplace_back(reinterpret_cast<T *>(sendbuf[i]));
+    if (is_root) {
+        input_ptr.reserve(sendbuf.size());
+        for (size_t i = 0; i < sendbuf.size(); ++i) {
+            if (sendbuf[i] == 0) {
+                throw std::invalid_argument(
+                    "scatter: root send slice " + std::to_string(i)
+                    + " must not be null when size > 0");
+            }
+            input_ptr.emplace_back(reinterpret_cast<T *>(sendbuf[i]));
+        }
+    }
+    // Non-root ranks deliberately ignore sendbuf completely: Gloo only
+    // consumes the input buffers on the root rank.
 
     T *output_ptr = reinterpret_cast<T *>(recvbuf);
 
-    // Configure ScatterOptions struct
     gloo::ScatterOptions opts_(context);
     opts_.setInputs(input_ptr, size);
     opts_.setOutput(output_ptr, size);
     opts_.setTag(tag);
     opts_.setRoot(root);
-
     gloo::scatter(opts_);
 }
+
+}  // namespace
 
 void scatter_wrapper(const std::shared_ptr<gloo::Context> &context,
                      std::vector<intptr_t> sendbuf,
@@ -47,36 +82,12 @@ void scatter_wrapper(const std::shared_ptr<gloo::Context> &context,
                      glooDataType_t datatype,
                      int root,
                      uint32_t tag) {
-    switch (datatype) {
-        case glooDataType_t::glooInt8:
-            scatter<int8_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooUint8:
-            scatter<uint8_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooInt32:
-            scatter<int32_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooUint32:
-            scatter<uint32_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooInt64:
-            scatter<int64_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooUint64:
-            scatter<uint64_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooFloat16:
-            scatter<gloo::float16>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooFloat32:
-            scatter<float_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        case glooDataType_t::glooFloat64:
-            scatter<double_t>(context, sendbuf, recvbuf, size, root, tag);
-            break;
-        default:
-            throw std::runtime_error("Unhandled dataType");
-    }
+    detail::requireContext(context, "scatter");
+    detail::checkRoot(root, context->size, "scatter");
+    dispatchDataType(datatype, [&](auto type_tag) {
+        using T = decltype(type_tag);
+        scatter<T>(context, sendbuf, recvbuf, size, root, tag);
+    });
 }
+
 }  // namespace xoscar

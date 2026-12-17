@@ -17,16 +17,25 @@ limitations under the License. */
 
 namespace xoscar {
 
+namespace {
+
 template <typename T>
 void recv(const std::shared_ptr<gloo::Context> &context,
           intptr_t recvbuf,
           size_t size,
           int peer,
           uint32_t tag) {
+    if (peer < 0 || peer >= context->size) {
+        throw std::invalid_argument(
+            "recv: peer must be a group-local rank in [0, "
+            + std::to_string(context->size) + "), got "
+            + std::to_string(peer));
+    }
     if (context->rank == peer)
         throw std::runtime_error(
             "peer equals to current rank. Please specify other peer values.");
 
+    detail::checkedElementBytes(size, sizeof(T), "recv");
     auto outputBuffer = context->createUnboundBuffer(
         reinterpret_cast<T *>(recvbuf), size * sizeof(T));
 
@@ -37,42 +46,18 @@ void recv(const std::shared_ptr<gloo::Context> &context,
     outputBuffer->waitRecv(context->getTimeout());
 }
 
+}  // namespace
+
 void recv_wrapper(const std::shared_ptr<gloo::Context> &context,
                   intptr_t recvbuf,
                   size_t size,
                   glooDataType_t datatype,
                   int peer,
                   uint32_t tag) {
-    switch (datatype) {
-        case glooDataType_t::glooInt8:
-            recv<int8_t>(context, recvbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooUint8:
-            recv<uint8_t>(context, recvbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooInt32:
-            recv<int32_t>(context, recvbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooUint32:
-            recv<uint32_t>(context, recvbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooInt64:
-            recv<int64_t>(context, recvbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooUint64:
-            recv<uint64_t>(context, recvbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooFloat16:
-            recv<gloo::float16>(context, recvbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooFloat32:
-            recv<float_t>(context, recvbuf, size, peer, tag);
-            break;
-        case glooDataType_t::glooFloat64:
-            recv<double_t>(context, recvbuf, size, peer, tag);
-            break;
-        default:
-            throw std::runtime_error("Unhandled dataType");
-    }
+    detail::requireContext(context, "recv");
+    dispatchDataType(datatype, [&](auto type_tag) {
+        using T = decltype(type_tag);
+        recv<T>(context, recvbuf, size, peer, tag);
+    });
 }
 }  // namespace xoscar
