@@ -1485,7 +1485,7 @@ def test_tcp_store_blocking_ops_release_gil(operation, unused_tcp_port):
                 process.join(5)
 
 
-def _tcp_store_ctor_worker(rank, port, go, done):
+def _tcp_store_ctor_worker(rank, port, go, done, received):
     if rank == 0:
         started = threading.Event()
 
@@ -1504,12 +1504,17 @@ def _tcp_store_ctor_worker(rank, port, go, done):
         helper_thread.join(5)
         store.set_bytes("server-key", b"ok")
         assert store.get_bytes("server-key") == b"ok"
+        # Keep the server alive until the client has read the key; otherwise
+        # the server may exit and reset the client's CHECK connection (Linux
+        # scheduler race).
+        assert received.wait(15), "client did not read server-key before exit"
         done.set()
     else:
         assert go.wait(15), "server ctor blocked the GIL; worker never got go"
         options = _tcp_store_options(port, server=False, num_workers=2)
         store = xp.rendezvous.TCPStore("127.0.0.1", options)
         assert store.get_bytes("server-key") == b"ok"
+        received.set()
         assert done.wait(15)
 
 
@@ -1517,9 +1522,11 @@ def test_tcp_store_ctor_releases_gil(unused_tcp_port):
     ctx = mp.get_context("spawn")
     go = ctx.Event()
     done = ctx.Event()
+    received = ctx.Event()
     processes = [
         ctx.Process(
-            target=_tcp_store_ctor_worker, args=(rank, unused_tcp_port, go, done)
+            target=_tcp_store_ctor_worker,
+            args=(rank, unused_tcp_port, go, done, received),
         )
         for rank in range(2)
     ]
