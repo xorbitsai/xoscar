@@ -19,23 +19,54 @@ limitations under the License. */
 
 namespace xoscar {
 
+namespace {
+
 template <typename T>
 void allgather(const std::shared_ptr<gloo::Context> &context,
                intptr_t sendbuf,
                intptr_t recvbuf,
                size_t size,
                uint32_t tag) {
-    T *input_ptr = reinterpret_cast<T *>(sendbuf);
-    T *output_ptr = reinterpret_cast<T *>(recvbuf);
+    const size_t total = detail::checkedMul(
+        size, static_cast<size_t>(context->size),
+        "allgather: size * group size");
+    detail::checkedElementBytes(total, sizeof(T), "allgather");
+    if (size == 0) {
+        return;
+    }
 
-    // Configure AllgatherOptions struct and call allgather function
     gloo::AllgatherOptions opts_(context);
-    opts_.setInput(input_ptr, size);
-    opts_.setOutput(output_ptr, size * context->size);
+    opts_.setInput(reinterpret_cast<T *>(sendbuf), size);
+    opts_.setOutput(reinterpret_cast<T *>(recvbuf), total);
     opts_.setTag(tag);
-
     gloo::allgather(opts_);
 }
+
+template <typename T>
+void allgatherv(const std::shared_ptr<gloo::Context> &context,
+                intptr_t sendbuf,
+                intptr_t recvbuf,
+                const std::vector<size_t> &elements,
+                uint32_t tag) {
+    size_t total = 0;
+    for (const auto count : elements) {
+        total += count;
+    }
+    detail::checkedElementBytes(total, sizeof(T), "allgatherv");
+    if (total == 0) {
+        // Every rank has zero elements: nothing to exchange.
+        return;
+    }
+
+    gloo::AllgathervOptions opts_(context);
+    opts_.setInput(reinterpret_cast<T *>(sendbuf),
+                   elements[static_cast<size_t>(context->rank)]);
+    opts_.setOutput(reinterpret_cast<T *>(recvbuf), elements);
+    opts_.setTag(tag);
+    gloo::allgatherv(opts_);
+}
+
+}  // namespace
 
 void allgather_wrapper(const std::shared_ptr<gloo::Context> &context,
                        intptr_t sendbuf,
@@ -43,55 +74,11 @@ void allgather_wrapper(const std::shared_ptr<gloo::Context> &context,
                        size_t size,
                        glooDataType_t datatype,
                        uint32_t tag) {
-    switch (datatype) {
-        case glooDataType_t::glooInt8:
-            allgather<int8_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint8:
-            allgather<uint8_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooInt32:
-            allgather<int32_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint32:
-            allgather<uint32_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooInt64:
-            allgather<int64_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint64:
-            allgather<uint64_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat16:
-            allgather<gloo::float16>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat32:
-            allgather<float_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat64:
-            allgather<double_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        default:
-            throw std::runtime_error("Unhandled dataType");
-    }
-}
-
-template <typename T>
-void allgatherv(const std::shared_ptr<gloo::Context> &context,
-                intptr_t sendbuf,
-                intptr_t recvbuf,
-                size_t size,
-                uint32_t tag) {
-    T *input_ptr = reinterpret_cast<T *>(sendbuf);
-    T *output_ptr = reinterpret_cast<T *>(recvbuf);
-
-    // Configure AllgatherOptions struct and call allgather function
-    gloo::AllgatherOptions opts_(context);
-    opts_.setInput(input_ptr, size);
-    opts_.setOutput(output_ptr, size * context->size);
-    opts_.setTag(tag);
-
-    gloo::allgather(opts_);
+    detail::requireContext(context, "allgather");
+    dispatchDataType(datatype, [&](auto type_tag) {
+        using T = decltype(type_tag);
+        allgather<T>(context, sendbuf, recvbuf, size, tag);
+    });
 }
 
 void allgatherv_wrapper(const std::shared_ptr<gloo::Context> &context,
@@ -99,37 +86,27 @@ void allgatherv_wrapper(const std::shared_ptr<gloo::Context> &context,
                         intptr_t recvbuf,
                         size_t size,
                         glooDataType_t datatype,
-                        uint32_t tag) {
-    switch (datatype) {
-        case glooDataType_t::glooInt8:
-            allgather<int8_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint8:
-            allgather<uint8_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooInt32:
-            allgather<int32_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint32:
-            allgather<uint32_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooInt64:
-            allgather<int64_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooUint64:
-            allgather<uint64_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat16:
-            allgather<gloo::float16>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat32:
-            allgather<float_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        case glooDataType_t::glooFloat64:
-            allgather<double_t>(context, sendbuf, recvbuf, size, tag);
-            break;
-        default:
-            throw std::runtime_error("Unhandled dataType");
+                        uint32_t tag,
+                        const std::optional<std::vector<int64_t>> &counts) {
+    detail::requireContext(context, "allgatherv");
+    if (!counts.has_value()) {
+        // Legacy equal-count behaviour: `size` elements per rank.
+        dispatchDataType(datatype, [&](auto type_tag) {
+            using T = decltype(type_tag);
+            allgather<T>(context, sendbuf, recvbuf, size, tag);
+        });
+        return;
     }
+
+    // Unequal-count path. Validate the metadata (independent of dtype) before
+    // dispatching: counts length, non-negativity, local count == size and
+    // overflow. The total recv element count is sum(counts).
+    const auto elements = detail::validateAllgathervCounts(
+        *counts, size, context->size, context->rank);
+    dispatchDataType(datatype, [&](auto type_tag) {
+        using T = decltype(type_tag);
+        allgatherv<T>(context, sendbuf, recvbuf, elements, tag);
+    });
 }
+
 }  // namespace xoscar

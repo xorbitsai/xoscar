@@ -14,32 +14,31 @@ limitations under the License. */
 
 #include <collective.h>
 #include <gloo/allreduce.h>
-#include <gloo/reduce.h>
 
 namespace xoscar {
+
+namespace {
 
 template <typename T>
 void allreduce(const std::shared_ptr<gloo::Context> &context,
                intptr_t sendbuf,
                intptr_t recvbuf,
                size_t size,
-               ReduceOp reduceop,
+               gloo::AllreduceOptions::Func fn,
                gloo::AllreduceOptions::Algorithm algorithm,
                uint32_t tag) {
-    std::vector<T *> input_ptr{reinterpret_cast<T *>(sendbuf)};
-    std::vector<T *> output_ptr{reinterpret_cast<T *>(recvbuf)};
-
-    // Configure AllreduceOptions struct and call allreduce function
+    // AllreduceOptions already accepts single input/output pointers, so no
+    // per-call std::vector allocations are needed here.
     gloo::AllreduceOptions opts_(context);
-    opts_.setInputs(input_ptr, size);
-    opts_.setOutputs(output_ptr, size);
+    opts_.setInput(reinterpret_cast<T *>(sendbuf), size);
+    opts_.setOutput(reinterpret_cast<T *>(recvbuf), size);
     opts_.setAlgorithm(algorithm);
-    gloo::ReduceOptions::Func fn = toFunction<T>(reduceop);
     opts_.setReduceFunction(fn);
     opts_.setTag(tag);
-
     gloo::allreduce(opts_);
 }
+
+}  // namespace
 
 void allreduce_wrapper(const std::shared_ptr<gloo::Context> &context,
                        intptr_t sendbuf,
@@ -49,45 +48,24 @@ void allreduce_wrapper(const std::shared_ptr<gloo::Context> &context,
                        ReduceOp reduceop,
                        gloo::AllreduceOptions::Algorithm algorithm,
                        uint32_t tag) {
-    switch (datatype) {
-        case glooDataType_t::glooInt8:
-            allreduce<int8_t>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        case glooDataType_t::glooUint8:
-            allreduce<uint8_t>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        case glooDataType_t::glooInt32:
-            allreduce<int32_t>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        case glooDataType_t::glooUint32:
-            allreduce<uint32_t>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        case glooDataType_t::glooInt64:
-            allreduce<int64_t>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        case glooDataType_t::glooUint64:
-            allreduce<uint64_t>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        case glooDataType_t::glooFloat16:
-            allreduce<gloo::float16>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        case glooDataType_t::glooFloat32:
-            allreduce<float_t>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        case glooDataType_t::glooFloat64:
-            allreduce<double_t>(
-                context, sendbuf, recvbuf, size, reduceop, algorithm, tag);
-            break;
-        default:
-            throw std::runtime_error("Unhandled dataType");
+    detail::requireContext(context, "allreduce");
+    if (algorithm != gloo::AllreduceOptions::Algorithm::UNSPECIFIED
+        && algorithm != gloo::AllreduceOptions::Algorithm::RING
+        && algorithm != gloo::AllreduceOptions::Algorithm::BCUBE) {
+        throw std::invalid_argument(
+            "allreduce: unsupported algorithm value "
+            + std::to_string(static_cast<int>(algorithm))
+            + " (expected UNSPECIFIED, RING or BCUBE)");
     }
+    dispatchDataType(datatype, [&](auto type_tag) {
+        using T = decltype(type_tag);
+        detail::checkedElementBytes(size, sizeof(T), "allreduce");
+        auto fn = toFunction<T>(reduceop, detail::glooDataTypeName(datatype));
+        if (size == 0) {
+            return;
+        }
+        allreduce<T>(context, sendbuf, recvbuf, size, fn, algorithm, tag);
+    });
 }
+
 }  // namespace xoscar
