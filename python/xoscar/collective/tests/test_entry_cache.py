@@ -67,7 +67,9 @@ def test_cache_hit_requires_same_loop_context_address_and_generation():
         # different loop -> miss (loop switch must never reuse the entry)
         assert core_mod._cache_lookup_rank_actor_ref(loop_b, ctx, addr, gen) is None
         # different context -> miss
-        assert core_mod._cache_lookup_rank_actor_ref(loop_a, object(), addr, gen) is None
+        assert (
+            core_mod._cache_lookup_rank_actor_ref(loop_a, object(), addr, gen) is None
+        )
         # different address -> miss
         assert (
             core_mod._cache_lookup_rank_actor_ref(loop_a, ctx, "tcp://other:1", gen)
@@ -129,9 +131,7 @@ def test_cache_invalidate_address_clears_only_that_address():
         assert "addr-a" not in core_mod._rank_actor_generations
         assert "addr-b" in core_mod._rank_actor_generations
         assert len(core_mod._actor_ref_cache) == 1
-        assert (
-            core_mod._cache_lookup_rank_actor_ref(loop, ctx, "addr-a", gen_a) is None
-        )
+        assert core_mod._cache_lookup_rank_actor_ref(loop, ctx, "addr-a", gen_a) is None
         assert (
             core_mod._cache_lookup_rank_actor_ref(loop, ctx, "addr-b", gen_b)
             is not None
@@ -210,8 +210,7 @@ def test_cache_is_bounded_lru():
         # the oldest entries were evicted; the newest remain
         assert core_mod._cache_lookup_rank_actor_ref(loops[0], ctx, addr, gen) is None
         assert (
-            core_mod._cache_lookup_rank_actor_ref(loops[-1], ctx, addr, gen)
-            is refs[-1]
+            core_mod._cache_lookup_rank_actor_ref(loops[-1], ctx, addr, gen) is refs[-1]
         )
         # touching an existing entry counts as most-recently-used
         core_mod._cache_store_rank_actor_ref(loops[-2], ctx, addr, gen, refs[-2])
@@ -476,9 +475,7 @@ async def test_cache_invalidated_by_full_destroy_and_reinit_same_and_new_port():
                 assert res["generations"] == []
                 assert res["env"] is None
 
-            r0, r1 = await asyncio.gather(
-                w0.reinit_probe(port), w1.reinit_probe(port)
-            )
+            r0, r1 = await asyncio.gather(w0.reinit_probe(port), w1.reinit_probe(port))
             for res in (r0, r1):
                 assert res["after_init"]["cache_len"] == 0
                 assert len(res["after_init"]["generations"]) == 1

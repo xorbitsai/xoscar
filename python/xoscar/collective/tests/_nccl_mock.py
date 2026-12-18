@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
+
 # ---------------------------------------------------------------------------
 # Recorder
 # ---------------------------------------------------------------------------
@@ -118,7 +119,7 @@ class FakeCupyArray:
                     acc *= max(dim, 1)
                 strides = tuple(reversed(rev))
             else:
-                strides = tuple(self.itemsize * (2 ** i) for i in range(len(self.shape)))
+                strides = tuple(self.itemsize * (2**i) for i in range(len(self.shape)))
         self.strides = tuple(int(s) for s in strides)
         self.__cuda_array_interface__ = {
             "shape": self.shape,
@@ -352,24 +353,27 @@ def make_fake_nccl(
             self._rec("recv", *args)
 
     if native_alltoall:
+
         def allToAll(self, *args):
             self._rec("allToAll", *args)
 
-        Comm.allToAll = allToAll
+        setattr(Comm, "allToAll", allToAll)
     if abort:
+
         def _abort(self):
             self._rec("abort")
 
-        Comm.abort = _abort
+        setattr(Comm, "abort", _abort)
     else:
-        Comm.abort = None
+        setattr(Comm, "abort", None)
     if destroy:
+
         def _destroy(self):
             self._rec("destroy")
 
-        Comm.destroy = _destroy
+        setattr(Comm, "destroy", _destroy)
     else:
-        Comm.destroy = None
+        setattr(Comm, "destroy", None)
 
     def get_unique_id():
         state["uid_calls"] += 1
@@ -404,6 +408,7 @@ def make_fake_nccl(
         get_build_version=lambda: 23007,
     )
     if group:
+
         def groupStart():
             recorder.add("nccl.groupStart")
 
@@ -584,7 +589,9 @@ class RecordingAdapter:
         self._enter("close")
 
 
-def make_adapter_factory(recorder: Recorder, **options: Any) -> Callable[..., RecordingAdapter]:
+def make_adapter_factory(
+    recorder: Recorder, **options: Any
+) -> Callable[..., RecordingAdapter]:
     """Return an ``adapter_factory`` closure recording into ``recorder``."""
 
     def factory(**kwargs: Any) -> RecordingAdapter:
@@ -742,6 +749,7 @@ class RecordingStore:
         # Only expose the branch-A native bytes API when the wrapped store has
         # it, so the baseline shim path is exercised on 08f5771 bindings.
         if hasattr(store, "set_bytes"):
+
             def _set_bytes(key, payload, timeout_ms=None):
                 if timeout_ms is not None:
                     try:
@@ -755,6 +763,7 @@ class RecordingStore:
 
             self.set_bytes = _set_bytes  # type: ignore[attr-defined]
         if hasattr(store, "get_bytes"):
+
             def _get_bytes(key, timeout_ms=None):
                 self.get_calls.append(key)
                 if timeout_ms is not None:
@@ -763,6 +772,7 @@ class RecordingStore:
 
             self.get_bytes = _get_bytes  # type: ignore[attr-defined]
         if hasattr(store, "check"):
+
             def _check(keys, timeout_ms=None):
                 self.check_calls.append(list(keys))
                 if timeout_ms is not None:
@@ -771,19 +781,16 @@ class RecordingStore:
 
             self.check = _check  # type: ignore[attr-defined]
         if hasattr(store, "compare_set"):
+
             def _compare_set(key, expected, desired, timeout_ms=None):
                 if timeout_ms is not None:
                     try:
-                        result = store.compare_set(
-                            key, expected, desired, timeout_ms
-                        )
+                        result = store.compare_set(key, expected, desired, timeout_ms)
                     except TypeError:
                         result = store.compare_set(key, expected, desired)
                 else:
                     result = store.compare_set(key, expected, desired)
-                self.compare_set_calls.append(
-                    (key, bytes(expected), bytes(desired))
-                )
+                self.compare_set_calls.append((key, bytes(expected), bytes(desired)))
                 return result
 
             self.compare_set = _compare_set  # type: ignore[attr-defined]
@@ -808,6 +815,7 @@ class RecordingStore:
         if timeout is None:
             return self._store.wait(list(keys))
         return self._store.wait(list(keys), timeout)
+
 
 # ---------------------------------------------------------------------------
 # Misc helpers

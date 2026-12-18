@@ -263,7 +263,11 @@ async def test_collective():
                 version = int(get_version())
             except Exception:  # pragma: no cover - broken binding
                 version = None
-        if device_count < 1 or version is None or version < _MULTI_RANK_ONE_GPU_MIN_NCCL_VERSION:
+        if (
+            device_count < 1
+            or version is None
+            or version < _MULTI_RANK_ONE_GPU_MIN_NCCL_VERSION
+        ):
             pytest.skip(
                 f"test_collective needs >= {world} CUDA devices for multi-GPU NCCL, "
                 f"or a single GPU with NCCL >= 2.32 (NCCL_MULTI_RANK_GPU_ENABLE; "

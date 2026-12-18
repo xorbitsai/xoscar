@@ -84,7 +84,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ..utils import is_linux
 from . import xoscar_pygloo as xp
 from .common import (
-    COLLECTIVE_DEVICE_ID_ENV_KEY,
     COLLECTIVE_TIMEOUT_ENV_KEY,
     RENDEZVOUS_MASTER_IP_ENV_KEY,
     RENDEZVOUS_MASTER_PORT_ENV_KEY,
@@ -179,8 +178,12 @@ def resolve_master_address(
     pg_options: Any = None, *, op: str = "collective"
 ) -> Tuple[str, int]:
     """Resolve the rendezvous master ip/port from options or the environment."""
-    master_ip = getattr(pg_options, "master_ip", None) if pg_options is not None else None
-    master_port = getattr(pg_options, "master_port", None) if pg_options is not None else None
+    master_ip = (
+        getattr(pg_options, "master_ip", None) if pg_options is not None else None
+    )
+    master_port = (
+        getattr(pg_options, "master_port", None) if pg_options is not None else None
+    )
     if master_ip is None:
         master_ip = os.environ.get(RENDEZVOUS_MASTER_IP_ENV_KEY, None)
     if master_port is None:
@@ -192,9 +195,7 @@ def resolve_master_address(
             f"pass pg_options.master_ip/master_port"
         )
     if not isinstance(master_ip, str) or not master_ip:
-        raise TypeError(
-            f"{op}: master ip must be a non-empty str; got {master_ip!r}"
-        )
+        raise TypeError(f"{op}: master ip must be a non-empty str; got {master_ip!r}")
     if isinstance(master_port, bool):
         raise TypeError(f"{op}: master port must be an int in [0, 65535]; got bool")
     try:
@@ -204,9 +205,7 @@ def resolve_master_address(
             f"{op}: master port must be an int in [0, 65535]; got {master_port!r}"
         ) from None
     if not 0 <= port <= 65535:
-        raise ValueError(
-            f"{op}: master port must be in [0, 65535]; got {port}"
-        )
+        raise ValueError(f"{op}: master port must be in [0, 65535]; got {port}")
     return master_ip, port
 
 
@@ -219,7 +218,9 @@ def member_fingerprint(global_ranks: Sequence[int]) -> str:
 def group_name_for(backend: str, global_ranks: Sequence[int]) -> str:
     """Handle name for a subgroup (kept identical to the baseline formula)."""
     return hashlib.sha1(
-        bytes(backend + "_".join(map(str, sorted(int(r) for r in global_ranks))), "utf-8")
+        bytes(
+            backend + "_".join(map(str, sorted(int(r) for r in global_ranks))), "utf-8"
+        )
     ).hexdigest()
 
 
@@ -251,9 +252,7 @@ def store_set_bytes(
     store.set(key, [chr(b) for b in payload])
 
 
-def store_get_bytes(
-    store: Any, key: str, timeout: Optional[float] = None
-) -> bytes:
+def store_get_bytes(store: Any, key: str, timeout: Optional[float] = None) -> bytes:
     """Read a byte-valued key from the host store.
 
     ``timeout`` (seconds, optional) bounds the response read on the native
@@ -344,7 +343,9 @@ def store_check(
             return bool(check(keys, remaining_ms))
         return bool(check(keys))
     try:
-        store_wait(store, keys, 0.005 if timeout is None else max(0.001, min(0.005, timeout)))
+        store_wait(
+            store, keys, 0.005 if timeout is None else max(0.001, min(0.005, timeout))
+        )
     except StoreTimeoutError:
         return False
     return True
@@ -406,9 +407,7 @@ def store_compare_set(
     )
 
 
-def store_get_recovered(
-    store: Any, key: str, timeout: Optional[float] = None
-) -> bytes:
+def store_get_recovered(store: Any, key: str, timeout: Optional[float] = None) -> bytes:
     """Read-only GET over a fresh, bounded control connection (Q01).
 
     Used only after a normal decision/join read hit a transport exception that
@@ -450,9 +449,7 @@ def store_get_recovered(
     return bytes(out)
 
 
-def store_delete_key(
-    store: Any, key: str, timeout: Optional[float] = None
-) -> bool:
+def store_delete_key(store: Any, key: str, timeout: Optional[float] = None) -> bool:
     fn = getattr(store, "delete_key", None)
     if not callable(fn):
         return False
@@ -505,6 +502,23 @@ def create_host_store(
 class CollectiveSession:
     """Owns the host store, nonce, group registry and lifecycle of one job."""
 
+    _lock: Any
+    _close_lock: Any
+    _close_cond: threading.Condition
+    _cond: threading.Condition
+    _closed: bool
+    _close_complete: bool
+    _rank: int
+    _world_size: int
+    _backend: str
+    _device_id: Optional[int]
+    _master_ip: str
+    _master_port: int
+    _local_ip: str
+    _timeout: float
+    _pg_options: Any
+    _cupy_module: Any
+
     def __init__(
         self,
         *,
@@ -519,7 +533,7 @@ class CollectiveSession:
         pg_options: Any = None,
         store: Any = None,
         cupy_module: Any = None,
-    ):
+    ) -> None:
         if backend not in ("gloo", "nccl"):
             raise NotImplementedError(
                 f"unsupported backend {backend!r}; supported backends: 'gloo', 'nccl'"
@@ -539,7 +553,9 @@ class CollectiveSession:
         if not 0 <= rank < world_size:
             raise ValueError(f"rank must be in [0, {world_size}); got {rank}")
         if device_id is not None:
-            if isinstance(device_id, bool) or not isinstance(device_id, numbers.Integral):
+            if isinstance(device_id, bool) or not isinstance(
+                device_id, numbers.Integral
+            ):
                 raise TypeError(
                     f"device_id must be None or a non-negative int; got {device_id!r}"
                 )
@@ -759,7 +775,9 @@ class CollectiveSession:
             key = f"{key}/{suffix}"
         return key
 
-    def _attempt_token_cache_key(self, backend: str, global_ranks: Sequence[int]) -> str:
+    def _attempt_token_cache_key(
+        self, backend: str, global_ranks: Sequence[int]
+    ) -> str:
         return f"{backend}:{member_fingerprint(global_ranks)}"
 
     @staticmethod
@@ -865,7 +883,9 @@ class CollectiveSession:
                             + max(0.02, min(0.15, float(timeout))),
                         )
                     except Exception:
-                        self._recover_cleanup_connection(timeout, "pruning old attempts")
+                        self._recover_cleanup_connection(
+                            timeout, "pruning old attempts"
+                        )
 
     def _recover_cleanup_connection(self, timeout: float, operation: str) -> None:
         """A failed maintenance RPC may have discarded the shared socket.
@@ -1059,9 +1079,7 @@ class CollectiveSession:
                 raise ValueError(f"{op}: {what} record is not a JSON object")
             kind = record.get("decision")
             if kind not in ("open", "commit", "abort"):
-                raise ValueError(
-                    f"{op}: malformed {what} record (decision={kind!r})"
-                )
+                raise ValueError(f"{op}: malformed {what} record (decision={kind!r})")
             if expected_token is not None and record.get("token") != expected_token:
                 raise ValueError(
                     f"{op}: {what} record token {record.get('token')!r} does "
@@ -1155,7 +1173,9 @@ class CollectiveSession:
                             raw = _read_recovered(decision_key, until_mono=deadline)
                         record = _parse_state(raw, expected_token=token)
                         if record["decision"] == "abort":
-                            _write_error(error_key, reason, timeout=_remaining(deadline))
+                            _write_error(
+                                error_key, reason, timeout=_remaining(deadline)
+                            )
                             return
                         if raw != open_bytes or time.monotonic() >= deadline:
                             raise RuntimeError("could not confirm preparation abort")
@@ -1176,7 +1196,9 @@ class CollectiveSession:
                     raise _commit_inconsistency(str(e)) from e
                 err = _terminal_error(record, token)
                 if err is not None:
-                    _write_error(error_key, str(err), timeout=_remaining(abort_verify_deadline))
+                    _write_error(
+                        error_key, str(err), timeout=_remaining(abort_verify_deadline)
+                    )
                     raise err
                 if record.get("decision") == "commit":
                     if (record.get("joins") or {}) == expected_joins:
@@ -1276,8 +1298,7 @@ class CollectiveSession:
                         token_bytes,
                         min(
                             exec_deadline,
-                            time.monotonic()
-                            + max(0.05, min(grace, 0.25)),
+                            time.monotonic() + max(0.05, min(grace, 0.25)),
                         ),
                     )
                 except Exception as e:
@@ -1309,8 +1330,7 @@ class CollectiveSession:
                                     key,
                                     until_mono=min(
                                         exec_deadline,
-                                        time.monotonic()
-                                        + max(0.05, min(grace, 0.25)),
+                                        time.monotonic() + max(0.05, min(grace, 0.25)),
                                     ),
                                 )
                         except Exception as e:
@@ -1337,9 +1357,7 @@ class CollectiveSession:
                     now = time.monotonic()
                     if now >= exec_deadline:
                         break
-                    _sleep_until(
-                        min(exec_deadline, now + max(poll, 0.005))
-                    )
+                    _sleep_until(min(exec_deadline, now + max(poll, 0.005)))
                 if not missing_acks and time.monotonic() < exec_deadline:
                     # SET is one-way. Confirm the release even when the send
                     # failed: the server may already have applied the write.
@@ -1366,9 +1384,7 @@ class CollectiveSession:
                 abort_deadline = _abort_deadline()
                 abort_bytes = _abort_bytes(token, reason)
                 try:
-                    result = _cas(
-                        decision_key, open_bytes, abort_bytes, abort_deadline
-                    )
+                    result = _cas(decision_key, open_bytes, abort_bytes, abort_deadline)
                 except Exception as e:
                     abort_verify_deadline = time.monotonic() + grace
                     outcome = _verify_after_rpc_failure(
@@ -1592,7 +1608,7 @@ class CollectiveSession:
         while True:
             with self._lock:
                 last = self._attempt_tokens.get(cache_key)
-            token = None
+            token = None  # type: ignore[assignment]
             while True:
                 try:
                     if _check([current_key], until_mono=local_deadline):
@@ -1656,9 +1672,7 @@ class CollectiveSession:
                     now = time.monotonic()
                     if now >= deadline:
                         break
-                    slice_deadline = min(
-                        deadline, now + max(0.02, min(grace, 0.25))
-                    )
+                    slice_deadline = min(deadline, now + max(0.02, min(grace, 0.25)))
                     raw_exec: Optional[bytes] = None
                     try:
                         raw_exec = _read(execute_key, until_mono=slice_deadline)
@@ -1701,6 +1715,7 @@ class CollectiveSession:
                 )
                 self._fail_control(message)
                 raise RuntimeError(message) from last_err
+
             try:
                 if not _check([meta_key], until_mono=member_deadline):
                     now = time.monotonic()
@@ -1723,6 +1738,7 @@ class CollectiveSession:
                     op, f"reading metadata/decision of attempt {token!r}", e
                 ) from e
 
+            assert state_record is not None
             if state_record.get("decision") != "open":
                 # R02: already-decided (failed/superseded) token: never join it;
                 # wait for a newer attempt within our remaining local budget.
@@ -1819,9 +1835,7 @@ class CollectiveSession:
                         f"before joining attempt {token!r}: "
                         f"{type(e).__name__}: {e}"
                     )
-                    abort_deadline = time.monotonic() + max(
-                        0.03, min(grace, 0.25)
-                    )
+                    abort_deadline = time.monotonic() + max(0.03, min(grace, 0.25))
                     try:
                         store_compare_set(
                             store,
@@ -1829,16 +1843,12 @@ class CollectiveSession:
                             open_bytes,
                             _abort_bytes(token, reason),
                             op=op,
-                            timeout=max(
-                                0.001, abort_deadline - time.monotonic()
-                            ),
+                            timeout=max(0.001, abort_deadline - time.monotonic()),
                         )
                         _write_error(
                             error_key,
                             reason,
-                            timeout=max(
-                                0.001, abort_deadline - time.monotonic()
-                            ),
+                            timeout=max(0.001, abort_deadline - time.monotonic()),
                         )
                     except Exception as abort_exc:
                         self._fail_control(
@@ -1935,14 +1945,16 @@ class CollectiveSession:
                 read_until = (
                     resolution_deadline if abort_attempted else give_up_deadline
                 )
-                raw: Optional[bytes] = None
+                decision_raw: Optional[bytes] = None
                 try:
-                    raw = _read(decision_key, until_mono=read_until)
+                    decision_raw = _read(decision_key, until_mono=read_until)
                 except StoreTimeoutError:
-                    raw = None
+                    decision_raw = None
                 except Exception as first_e:
                     try:
-                        raw = _read_recovered(decision_key, until_mono=read_until)
+                        decision_raw = _read_recovered(
+                            decision_key, until_mono=read_until
+                        )
                     except Exception as rec_e:
                         raise self._control_error(
                             op,
@@ -1951,18 +1963,20 @@ class CollectiveSession:
                             f"read failed ({type(rec_e).__name__}: {rec_e})",
                             first_e,
                         ) from first_e
-                record: Optional[Dict[str, Any]] = None
-                if raw is not None:
+                decision_record: Optional[Dict[str, Any]] = None
+                if decision_raw is not None:
                     try:
-                        record = _parse_state(raw, expected_token=token)
+                        decision_record = _parse_state(
+                            decision_raw, expected_token=token
+                        )
                     except ValueError as e:
                         message = str(e)
                         raise _commit_inconsistency(message) from e
-                if record is not None:
-                    kind = record.get("decision")
+                if decision_record is not None:
+                    kind = decision_record.get("decision")
                     if kind == "commit":
-                        joins = record.get("joins") or {}
-                        if joins.get(str(group_rank)) == req_id:
+                        commit_joins = decision_record.get("joins") or {}
+                        if commit_joins.get(str(group_rank)) == req_id:
                             return _member_await_execute()
                         message = (
                             f"{op}: control channel inconsistency: commit "
@@ -1974,7 +1988,9 @@ class CollectiveSession:
                         raise _commit_inconsistency(message)
                     if kind == "abort":
                         raise StoreTimeoutError(
-                            str(record.get("reason") or "group attempt aborted")
+                            str(
+                                decision_record.get("reason") or "group attempt aborted"
+                            )
                         )
                 now = time.monotonic()
                 if not abort_attempted:
@@ -1998,9 +2014,7 @@ class CollectiveSession:
                             open_bytes,
                             abort_bytes,
                             op=op,
-                            timeout=max(
-                                0.001, resolution_deadline - time.monotonic()
-                            ),
+                            timeout=max(0.001, resolution_deadline - time.monotonic()),
                         )
                     except Exception as e:
                         arb_error = e
@@ -2017,16 +2031,12 @@ class CollectiveSession:
                             )
                             raise StoreTimeoutError(reason)
                         try:
-                            result_record = _parse_state(
-                                result, expected_token=token
-                            )
+                            result_record = _parse_state(result, expected_token=token)
                         except ValueError as e:
                             raise _commit_inconsistency(str(e)) from e
                         kind = result_record.get("decision")
                         if kind == "abort":
-                            abort_reason = str(
-                                result_record.get("reason") or reason
-                            )
+                            abort_reason = str(result_record.get("reason") or reason)
                             _write_error(
                                 error_key,
                                 abort_reason,
@@ -2037,8 +2047,8 @@ class CollectiveSession:
                             )
                             raise StoreTimeoutError(abort_reason)
                         if kind == "commit":
-                            joins = result_record.get("joins") or {}
-                            if joins.get(str(group_rank)) == req_id:
+                            commit_joins = result_record.get("joins") or {}
+                            if commit_joins.get(str(group_rank)) == req_id:
                                 # Commit won the race: all participants enter.
                                 return _member_await_execute()
                             message = (
@@ -2093,9 +2103,7 @@ class CollectiveSession:
                         open_bytes,
                         abort_bytes,
                         op=op,
-                        timeout=max(
-                            0.001, resolution_deadline - time.monotonic()
-                        ),
+                        timeout=max(0.001, resolution_deadline - time.monotonic()),
                     )
                 except Exception as e:
                     arb_error = e
@@ -2105,15 +2113,11 @@ class CollectiveSession:
                         _write_error(
                             error_key,
                             abort_reason_text,
-                            timeout=max(
-                                0.001, resolution_deadline - time.monotonic()
-                            ),
+                            timeout=max(0.001, resolution_deadline - time.monotonic()),
                         )
                         raise StoreTimeoutError(abort_reason_text)
                     try:
-                        result_record = _parse_state(
-                            retry_result, expected_token=token
-                        )
+                        result_record = _parse_state(retry_result, expected_token=token)
                     except ValueError as e:
                         raise _commit_inconsistency(str(e)) from e
                     kind = result_record.get("decision")
@@ -2124,14 +2128,12 @@ class CollectiveSession:
                         _write_error(
                             error_key,
                             abort_reason,
-                            timeout=max(
-                                0.001, resolution_deadline - time.monotonic()
-                            ),
+                            timeout=max(0.001, resolution_deadline - time.monotonic()),
                         )
                         raise StoreTimeoutError(abort_reason)
                     if kind == "commit":
                         joins = result_record.get("joins") or {}
-                        if joins.get(str(group_rank)) == req_id:
+                        if commit_joins.get(str(group_rank)) == req_id:
                             return _member_await_execute()
                         message = (
                             f"{op}: control channel inconsistency: commit "
@@ -2142,8 +2144,7 @@ class CollectiveSession:
                         )
                         raise _commit_inconsistency(message)
                     arb_error = RuntimeError(
-                        f"compare_set returned non-terminal state "
-                        f"{result_record!r}"
+                        f"compare_set returned non-terminal state " f"{result_record!r}"
                     )
                 _sleep_until(min(resolution_deadline, time.monotonic() + poll))
 
@@ -2176,15 +2177,18 @@ class CollectiveSession:
                 raise RuntimeError("collective session is closed")
             if self._device is None:
                 if is_linux():
-                    attr = xp.transport.tcp.attr(self._local_ip)
-                    self._device = xp.transport.tcp.CreateDevice(attr)
+                    attr = xp.transport.tcp.attr(self._local_ip)  # type: ignore[attr-defined]
+                    self._device = xp.transport.tcp.CreateDevice(attr)  # type: ignore[call-arg,arg-type]
                 else:
-                    if hasattr(xp, "transport_uv_available") and not xp.transport_uv_available():
+                    if (
+                        hasattr(xp, "transport_uv_available")
+                        and not xp.transport_uv_available()
+                    ):
                         raise RuntimeError(
                             "the Gloo libuv transport is not available in this build"
                         )
-                    attr = xp.transport.uv.attr(self._local_ip)
-                    self._device = xp.transport.uv.CreateDevice(attr)
+                    attr = xp.transport.uv.attr(self._local_ip)  # type: ignore[attr-defined]
+                    self._device = xp.transport.uv.CreateDevice(attr)  # type: ignore[attr-defined]
             return self._device
 
     # -- group registry ----------------------------------------------------
@@ -2250,7 +2254,9 @@ class CollectiveSession:
     def _register(self, name: str, pg: Any) -> None:
         with self._lock:
             if self._closed:
-                raise RuntimeError(f"collective session is closed; cannot register {name!r}")
+                raise RuntimeError(
+                    f"collective session is closed; cannot register {name!r}"
+                )
             self._groups[name] = pg
 
     def _build_group(
@@ -2266,7 +2272,7 @@ class CollectiveSession:
         if self._backend == "gloo":
             from .process_group import ProcessGroupGloo
 
-            pg = ProcessGroupGloo(
+            pg: Any = ProcessGroupGloo(
                 self._local_ip,
                 int(group_rank),
                 group_size,
@@ -2282,7 +2288,7 @@ class CollectiveSession:
             pg = ProcessGroupNCCL(
                 self._local_ip,
                 int(group_rank),
-                self._device_id,
+                self._device_id,  # type: ignore[arg-type]
                 group_size,
                 group_name=name,
                 pg_options=pg_options,
@@ -2296,7 +2302,9 @@ class CollectiveSession:
         return pg
 
     # -- Q06: bounded attempt-record retention -----------------------------
-    def _delete_attempt_keys(self, attempt: str, ranks: Sequence[int], deadline: float) -> bool:
+    def _delete_attempt_keys(
+        self, attempt: str, ranks: Sequence[int], deadline: float
+    ) -> bool:
         """Best-effort deletion of all control records under ``attempt/``.
 
         Prefers a single server-side prefix delete (covers Gloo rendezvous keys
@@ -2369,9 +2377,7 @@ class CollectiveSession:
             over_cap = idx < total - MAX_RETAINED_ATTEMPTS
             all_done = False
             if not over_cap:
-                done_keys = [
-                    f"{attempt}/done/{r}" for r in range(len(ranks))
-                ]
+                done_keys = [f"{attempt}/done/{r}" for r in range(len(ranks))]
                 all_done = store_check(
                     self._store,
                     done_keys,
@@ -2382,9 +2388,9 @@ class CollectiveSession:
             if not self._delete_attempt_keys(attempt, ranks, keep_deadline):
                 continue
             with self._lock:
-                history = self._attempt_history.get(cache_key)
-                if history is not None and old_token in history:
-                    history.remove(old_token)
+                history_after = self._attempt_history.get(cache_key)
+                if history_after is not None and old_token in history_after:
+                    history_after.remove(old_token)
 
     def _start_build(self, name: str, op: str, wait_deadline: float) -> Tuple[str, Any]:
         """Reserve a group name for building without holding the registry lock.
@@ -2497,7 +2503,9 @@ class CollectiveSession:
             op,
         )
 
-    def create_subgroup(self, ranks: Sequence[int], pg_options: Any = None) -> Optional[str]:
+    def create_subgroup(
+        self, ranks: Sequence[int], pg_options: Any = None
+    ) -> Optional[str]:
         """Create a subgroup for ``ranks``; returns the handle or ``None`` if non-member.
 
         ``ranks`` are global ranks; members are sorted to derive group ranks.
@@ -2739,7 +2747,6 @@ class CollectiveSession:
                 self._close_cond.notify_all()
         if errors:
             raise errors[0]
-
 
 
 __all__ = [

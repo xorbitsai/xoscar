@@ -13,24 +13,23 @@ See the License for the specific language governing permissions and
 limitations under the License. */
 #pragma once
 
+#include <cstdint>
 #include <gloo/allreduce.h>
 #include <gloo/context.h>
 #include <gloo/math.h>
 #include <gloo/types.h>
+#include <limits>
+#include <optional>
 #include <pybind11/chrono.h>
 #include <pybind11/complex.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
-#include <workspace.h>
-
-#include <cstdint>
-#include <limits>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
+#include <workspace.h>
 
 namespace xoscar {
 
@@ -108,15 +107,14 @@ inline void checkRoot(int root, int world_size, const char *op) {
 }
 
 // Check that `count * element_size` fits in size_t without overflowing.
-inline size_t checkedElementBytes(size_t count,
-                                  size_t element_size,
-                                  const char *op) {
+inline size_t
+checkedElementBytes(size_t count, size_t element_size, const char *op) {
     if (element_size != 0
         && count > std::numeric_limits<size_t>::max() / element_size) {
-        throw std::overflow_error(
-            std::string(op) + ": element count " + std::to_string(count)
-            + " * element size " + std::to_string(element_size)
-            + " overflows size_t");
+        throw std::overflow_error(std::string(op) + ": element count "
+                                  + std::to_string(count) + " * element size "
+                                  + std::to_string(element_size)
+                                  + " overflows size_t");
     }
     return count * element_size;
 }
@@ -138,10 +136,10 @@ inline constexpr size_t kMaxGlooElementSize = 8;
 // for an element size of `element_size` bytes.
 //
 // The pinned Gloo constructor
-// (third_party/gloo/gloo/reduce_scatter.h) computes `bytes_(count_ * sizeof(T))`
-// and stores it in a plain `int` member, so `count * sizeof(T)` must not
-// exceed INT_MAX. `count_` is an `int` as well, and the remaining sizes are
-// either derived from `count_` or kept in `size_t`:
+// (third_party/gloo/gloo/reduce_scatter.h) computes `bytes_(count_ *
+// sizeof(T))` and stores it in a plain `int` member, so `count * sizeof(T)`
+// must not exceed INT_MAX. `count_` is an `int` as well, and the remaining
+// sizes are either derived from `count_` or kept in `size_t`:
 //   * `chunkSize_ = (count_ + chunks_ - 1) / chunks_` and
 //     `chunkBytes_ = chunkSize_ * sizeof(T)` are `size_t`; because
 //     `chunkSize_ <= count_`, `chunkBytes_` never exceeds `bytes_`;
@@ -154,8 +152,7 @@ inline size_t maxReduceScatterElements(size_t element_size) {
         throw std::invalid_argument(
             "reduce_scatter: element size must be positive");
     }
-    return static_cast<size_t>(std::numeric_limits<int>::max())
-           / element_size;
+    return static_cast<size_t>(std::numeric_limits<int>::max()) / element_size;
 }
 
 // Reject a reduce_scatter element count that the pinned Gloo implementation
@@ -182,8 +179,7 @@ inline void validateReduceScatterLimits(size_t size,
             std::string(op) + ": size " + std::to_string(size)
             + " exceeds INT_MAX; Gloo reduce_scatter counts are 32-bit"
             + dtype_desc() + " (maximum is "
-            + std::to_string(std::numeric_limits<int>::max())
-            + " elements)");
+            + std::to_string(std::numeric_limits<int>::max()) + " elements)");
     }
     const size_t limit = maxReduceScatterElements(element_size);
     if (size > limit) {
@@ -220,8 +216,7 @@ inline std::vector<size_t> validateAllgathervCounts(
         if (counts[i] < 0) {
             throw std::invalid_argument(
                 "allgatherv: counts[" + std::to_string(i)
-                + "] must be non-negative, got "
-                + std::to_string(counts[i]));
+                + "] must be non-negative, got " + std::to_string(counts[i]));
         }
         const auto count = static_cast<size_t>(counts[i]);
         if (count > std::numeric_limits<size_t>::max() - total) {
@@ -234,14 +229,13 @@ inline std::vector<size_t> validateAllgathervCounts(
     if (size != elements[static_cast<size_t>(rank)]) {
         throw std::invalid_argument(
             "allgatherv: size is the local send element count and must equal "
-            "counts[rank]; got size=" + std::to_string(size)
-            + ", counts[" + std::to_string(rank) + "]="
-            + std::to_string(elements[static_cast<size_t>(rank)]));
+            "counts[rank]; got size="
+            + std::to_string(size) + ", counts[" + std::to_string(rank)
+            + "]=" + std::to_string(elements[static_cast<size_t>(rank)]));
     }
     if (total > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
-        throw std::overflow_error(
-            "allgatherv: total element count " + std::to_string(total)
-            + " is too large");
+        throw std::overflow_error("allgatherv: total element count "
+                                  + std::to_string(total) + " is too large");
     }
     return elements;
 }

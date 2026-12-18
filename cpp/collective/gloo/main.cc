@@ -30,19 +30,23 @@ bool transport_uv_available() { return GLOO_HAVE_TRANSPORT_UV; }
 }  // namespace xoscar
 PYBIND11_MAKE_OPAQUE(std::vector<std::string>);
 PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
-    m.doc() =
-        "Low-level Gloo bindings for xoscar collectives.\n\n"
-        "All buffer arguments are raw integer addresses (for example "
-        "``numpy.ndarray.ctypes.data``); the caller must keep the arrays and "
-        "the context alive for the duration of the call and is responsible for "
-        "their capacity (the bindings cannot infer allocation sizes). ``size`` "
-        "is always an element count, ``tag`` is a Gloo-only collective tag and "
-        "``root``/``peer`` are group-local ranks. Blocking collective calls "
-        "(allreduce, allgather, allgatherv, reduce, scatter, gather, broadcast, "
-        "all_to_all, barrier, reduce_scatter on Linux) and send/recv release "
-        "the GIL while they wait; do not share mutable Python state between "
-        "the calling thread and the native code. invalid metadata raises "
-        "ValueError/TypeError; Gloo runtime failures raise RuntimeError.";
+    m.doc()
+        = "Low-level Gloo bindings for xoscar collectives.\n\n"
+          "All buffer arguments are raw integer addresses (for example "
+          "``numpy.ndarray.ctypes.data``); the caller must keep the arrays and "
+          "the context alive for the duration of the call and is responsible "
+          "for "
+          "their capacity (the bindings cannot infer allocation sizes). "
+          "``size`` "
+          "is always an element count, ``tag`` is a Gloo-only collective tag "
+          "and "
+          "``root``/``peer`` are group-local ranks. Blocking collective calls "
+          "(allreduce, allgather, allgatherv, reduce, scatter, gather, "
+          "broadcast, "
+          "all_to_all, barrier, reduce_scatter on Linux) and send/recv release "
+          "the GIL while they wait; do not share mutable Python state between "
+          "the calling thread and the native code. invalid metadata raises "
+          "ValueError/TypeError; Gloo runtime failures raise RuntimeError.";
 
     m.def("transport_tcp_available",
           &xoscar::transport_tcp_available,
@@ -74,7 +78,8 @@ PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
                gloo::detail::AllreduceOptionsImpl::Algorithm::UNSPECIFIED)
         .value("RING", gloo::detail::AllreduceOptionsImpl::Algorithm::RING)
         .value("BCUBE", gloo::detail::AllreduceOptionsImpl::Algorithm::BCUBE)
-        .value("SUM", gloo::detail::AllreduceOptionsImpl::Algorithm::UNSPECIFIED);
+        .value("SUM",
+               gloo::detail::AllreduceOptionsImpl::Algorithm::UNSPECIFIED);
 
     pybind11::enum_<xoscar::glooDataType_t>(
         m, "GlooDataType_t", pybind11::arithmetic())
@@ -111,8 +116,7 @@ PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
              "peak_retained_bytes, peak_allocated_bytes, buffers.")
         .def_property_readonly("max_retain_bytes",
                                &xoscar::Workspace::max_retain_bytes)
-        .def_property_readonly("max_buffers",
-                               &xoscar::Workspace::max_buffers);
+        .def_property_readonly("max_buffers", &xoscar::Workspace::max_buffers);
 
     m.def("allreduce",
           &xoscar::allreduce_wrapper,
@@ -168,9 +172,13 @@ PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
            xoscar::glooDataType_t datatype,
            int root,
            uint32_t tag) {
-            xoscar::scatter_wrapper(
-                context, sendbuf.value_or(std::vector<intptr_t>{}), recvbuf,
-                size, datatype, root, tag);
+            xoscar::scatter_wrapper(context,
+                                    sendbuf.value_or(std::vector<intptr_t>{}),
+                                    recvbuf,
+                                    size,
+                                    datatype,
+                                    root,
+                                    tag);
         },
         pybind11::arg("context") = nullptr,
         pybind11::arg("sendbuf") = pybind11::none(),
@@ -227,8 +235,7 @@ PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
     // itself is Linux-only) so the Python layer and tests can check the
     // boundary without allocating huge buffers. `element_size` is restricted
     // to the sizes of the supported Gloo dtypes (1..8 bytes).
-    auto validateReduceScatterElementSize
-        = [](int64_t element_size) -> size_t {
+    auto validateReduceScatterElementSize = [](int64_t element_size) -> size_t {
         if (element_size <= 0
             || static_cast<uint64_t>(element_size)
                    > xoscar::detail::kMaxGlooElementSize) {
@@ -255,8 +262,7 @@ PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
         "(the supported Gloo dtypes are at most 8 bytes wide).");
     m.def(
         "gloo_reduce_scatter_validate_size",
-        [validateReduceScatterElementSize](int64_t size,
-                                           int64_t element_size) {
+        [validateReduceScatterElementSize](int64_t size, int64_t element_size) {
             if (size < 0) {
                 throw std::invalid_argument(
                     "gloo_reduce_scatter_validate_size: size must be "
@@ -265,10 +271,12 @@ PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
             }
             xoscar::detail::validateReduceScatterLimits(
                 static_cast<size_t>(size),
-                validateReduceScatterElementSize(element_size), nullptr,
+                validateReduceScatterElementSize(element_size),
+                nullptr,
                 "reduce_scatter");
         },
-        pybind11::arg("size"), pybind11::arg("element_size"),
+        pybind11::arg("size"),
+        pybind11::arg("element_size"),
         "Validate ``size`` elements of ``element_size`` bytes against Gloo "
         "reduce_scatter's limits.\n\n"
         "Raises ``ValueError`` when the element count exceeds INT_MAX or when "

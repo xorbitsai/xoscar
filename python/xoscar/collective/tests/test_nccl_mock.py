@@ -30,7 +30,6 @@ T04/T17d, and NCCL allreduce algorithm behaviour (T07).
 from __future__ import annotations
 
 import datetime
-import json
 import multiprocessing as mp
 import os
 import subprocess
@@ -39,7 +38,6 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -181,8 +179,7 @@ def make_cluster(count, *, timeout=5.0):
     # tests with RecordingStore around TCPStore).
     store = FakeStore()
     return [
-        MockRank(r, count, RecordingStore(store), timeout=timeout)
-        for r in range(count)
+        MockRank(r, count, RecordingStore(store), timeout=timeout) for r in range(count)
     ], store
 
 
@@ -238,15 +235,15 @@ def _run_concurrent(functions, timeout=30.0):
         )
     if errors:
         index, exc, tb = errors[0]
-        raise AssertionError(f"mock group creation failed at index {index}:\n{tb}") from exc
+        raise AssertionError(
+            f"mock group creation failed at index {index}:\n{tb}"
+        ) from exc
     return results
 
 
 def make_pgs(ranks, **adapter_opts):
     """Create one mock PG per rank concurrently; returns [(pg, adapter, rec), ...]."""
-    return _run_concurrent(
-        [lambda env=env: env.pg(**adapter_opts) for env in ranks]
-    )
+    return _run_concurrent([lambda env=env: env.pg(**adapter_opts) for env in ranks])
 
 
 def adapter_kinds(recorder):
@@ -302,7 +299,10 @@ def test_nccl_id_codec_roundtrip_negative_and_zero_bytes():
         (b"", ValueError),
         (b"\x00" * 127, ValueError),
         (b"\x00" * 129, ValueError),
-        (tuple(range(128)), ValueError),  # 0..127 is 128 entries actually valid -> see below
+        (
+            tuple(range(128)),
+            ValueError,
+        ),  # 0..127 is 128 entries actually valid -> see below
     ],
 )
 def test_nccl_id_codec_rejects_bad_lengths(bad, exc):
@@ -412,7 +412,11 @@ def test_adapter_capabilities_native_alltoall_and_group_helpers():
     fake_cupy = make_fake_cupy(rec)
     fake_nccl = make_fake_nccl(rec, native_alltoall=True, group=False)
     adapter = NCCLCommunicatorAdapter(
-        size=2, rank=0, comm_id=default_uid(1), cupy_module=fake_cupy, nccl_module=fake_nccl
+        size=2,
+        rank=0,
+        comm_id=default_uid(1),
+        cupy_module=fake_cupy,
+        nccl_module=fake_nccl,
     )
     caps = adapter.capabilities()
     assert caps["native_alltoall"] is True
@@ -427,7 +431,11 @@ def test_adapter_capabilities_native_alltoall_and_group_helpers():
     rec2 = Recorder()
     fake2 = make_fake_nccl(rec2, native_alltoall=False, group=True)
     adapter2 = NCCLCommunicatorAdapter(
-        size=2, rank=0, comm_id=default_uid(2), cupy_module=make_fake_cupy(rec2), nccl_module=fake2
+        size=2,
+        rank=0,
+        comm_id=default_uid(2),
+        cupy_module=make_fake_cupy(rec2),
+        nccl_module=fake2,
     )
     assert adapter2.supports_native_alltoall is False
     with pytest.raises(NotImplementedError):
@@ -468,7 +476,11 @@ def test_adapter_close_abort_and_idempotence():
 
     fake_nccl2.NcclCommunicator = FailingComm
     adapter2 = NCCLCommunicatorAdapter(
-        size=1, rank=0, comm_id=default_uid(2), cupy_module=make_fake_cupy(rec2), nccl_module=fake_nccl2
+        size=1,
+        rank=0,
+        comm_id=default_uid(2),
+        cupy_module=make_fake_cupy(rec2),
+        nccl_module=fake_nccl2,
     )
     with pytest.raises(RuntimeError, match="destroy boom"):
         adapter2.close()
@@ -480,7 +492,11 @@ def test_adapter_close_abort_and_idempotence():
     rec3 = Recorder()
     fake_nccl3 = make_fake_nccl(rec3, destroy=False, abort=True)
     adapter3 = NCCLCommunicatorAdapter(
-        size=1, rank=0, comm_id=default_uid(3), cupy_module=make_fake_cupy(rec3), nccl_module=fake_nccl3
+        size=1,
+        rank=0,
+        comm_id=default_uid(3),
+        cupy_module=make_fake_cupy(rec3),
+        nccl_module=fake_nccl3,
     )
     assert adapter3.supports_destroy is False and adapter3.supports_abort is True
     assert adapter3.abort() is True
@@ -593,14 +609,14 @@ def test_default_group_id_exchange_and_store_keys():
     token_key = f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"
     prefix = f"xoscar/{nonce}/nccl/{fp}/t"
     id_keys = [
-        k
-        for k, _ in store.set_calls
-        if k.startswith(prefix) and k.endswith("/nccl_id")
+        k for k, _ in store.set_calls if k.startswith(prefix) and k.endswith("/nccl_id")
     ]
     assert len(id_keys) == 1
     id_key = id_keys[0]
     # token is a random 32-hex attempt identifier, not the old /g0/ generation.
-    assert id_key.startswith(prefix) and len(id_key.split("/t", 1)[1].split("/")[0]) == 32
+    assert (
+        id_key.startswith(prefix) and len(id_key.split("/t", 1)[1].split("/")[0]) == 32
+    )
 
     assert store.set_calls[0][0] == nonce_key
     assert [k for k, _ in store.set_calls].count(id_key) == 1
@@ -645,9 +661,13 @@ def test_default_group_id_exchange_and_store_keys():
     assert store.data[id_key] == uid0
     # UID must come from nccl.get_unique_id(), not a fixed 0..127 placeholder
     assert uid0 != bytes(range(128))
-    uid_events = [e for e in ranks[0].recorder.events if e["kind"] == "nccl.get_unique_id"]
+    uid_events = [
+        e for e in ranks[0].recorder.events if e["kind"] == "nccl.get_unique_id"
+    ]
     assert len(uid_events) == 1 and uid_events[0]["uid"] == uid0
-    assert not [e for e in ranks[1].recorder.events if e["kind"] == "nccl.get_unique_id"]
+    assert not [
+        e for e in ranks[1].recorder.events if e["kind"] == "nccl.get_unique_id"
+    ]
 
     for env in ranks:
         pg = env.default
@@ -696,7 +716,9 @@ def test_subgroup_nonprefix_identity_and_nonmembers(monkeypatch):
     # rank 0 (non-member) never touched the subgroup's keys (checks, reads,
     # writes, waits); non-members do not participate in the attempt protocol.
     assert not any(prefix_12 in k for k in ranks[0].store.get_calls)
-    assert all(prefix_12 not in keys for keys in ranks[0].store.check_calls for keys in keys)
+    assert all(
+        prefix_12 not in keys for keys in ranks[0].store.check_calls for keys in keys
+    )
     assert all(prefix_12 not in keys for keys, _ in ranks[0].store.wait_calls)
     assert not any(k.startswith(prefix_12) for k, _ in ranks[0].store.set_calls)
     # member rank 2 (group rank 1) reads the ID after the commit decision;
@@ -756,7 +778,9 @@ def test_subgroup_nonprefix_identity_and_nonmembers(monkeypatch):
     prefix_02 = f"xoscar/{nonce}/nccl/{fp_02}"
     assert all(prefix_02 not in keys for keys, _ in ranks[1].store.wait_calls)
     assert key_02 not in ranks[1].store.get_calls
-    assert all(prefix_02 not in keys for keys in ranks[1].store.check_calls for keys in keys)
+    assert all(
+        prefix_02 not in keys for keys in ranks[1].store.check_calls for keys in keys
+    )
     assert not any(k.startswith(prefix_02) for k, _ in ranks[1].store.set_calls)
 
     # all ranks have separate communicators for default vs subgroup
@@ -839,9 +863,7 @@ def test_failed_group_attempt_consumes_generation_and_retry_uses_new_uid():
     # store (stale): a retry must neither read nor reuse them.
     token_0 = bytes(store.data[token_key]).decode("ascii")
     id_keys_0 = [
-        k
-        for k in store.data
-        if k.startswith(prefix) and k.endswith("/nccl_id")
+        k for k in store.data if k.startswith(prefix) and k.endswith("/nccl_id")
     ]
     assert len(id_keys_0) == 1
     assert token_0 in id_keys_0[0]
@@ -850,7 +872,10 @@ def test_failed_group_attempt_consumes_generation_and_retry_uses_new_uid():
     # Retry: both members attempt together; generation 1 is consumed and a new
     # attempt token / ID namespace is published (old keys are ignored).
     second = _run_concurrent(
-        [lambda env=env: env.session.create_subgroup([1, 2]) for env in (ranks[1], ranks[2])]
+        [
+            lambda env=env: env.session.create_subgroup([1, 2])
+            for env in (ranks[1], ranks[2])
+        ]
     )
     assert second == [name, name]
     pg1 = ranks[1].session.get(name)
@@ -1101,7 +1126,11 @@ def test_reduce_root_and_nonroot_recv_handling(monkeypatch):
     recv_r1 = ranks[1].arr((4,), np.int32, ptr=0x6000)
     nr_pg.reduce(send_r1, recv_r1, op=CollectiveReduceOp.MAX, root=1)
     call = nr_rec.of("reduce")[-1]
-    assert call["root"] == 1 and call["recv_ptr"] == 0x6000 and call["op"] is CollectiveReduceOp.MAX
+    assert (
+        call["root"] == 1
+        and call["recv_ptr"] == 0x6000
+        and call["op"] is CollectiveReduceOp.MAX
+    )
     root_pg.reduce(send, None, op=CollectiveReduceOp.MAX, root=1)
     call = root_rec.of("reduce")[-1]
     assert call["root"] == 1 and call["recv_ptr"] == 0
@@ -1207,7 +1236,9 @@ def test_scatter_list_and_block_pointer_arithmetic_no_concatenate(monkeypatch):
                 pg.scatter(ignored, recv, root=root)
                 assert adapter_kinds(rec) == ["group_start", "recv", "group_end"]
                 call = rec.of("recv")[0]
-                assert call["ptr"] == ptr and call["peer"] == root and call["count"] == n
+                assert (
+                    call["ptr"] == ptr and call["peer"] == root and call["count"] == n
+                )
                 assert rec.of("send") == []
                 assert env.recorder.memcpy_calls == []
                 assert "forbidden:concatenate" not in env.recorder.kinds()
@@ -1271,12 +1302,16 @@ def test_reduce_scatter_requires_equal_counts_and_rejects_before_enqueue():
 
     # zero-length: validated then a local no-op (no native call)
     pg.reduce_scatter(
-        env.arr((0,), np.int32, ptr=0x5000), env.arr((0,), np.int32, ptr=0x6000), [0, 0, 0]
+        env.arr((0,), np.int32, ptr=0x5000),
+        env.arr((0,), np.int32, ptr=0x6000),
+        [0, 0, 0],
     )
     assert rec.events == []
 
 
-@pytest.mark.parametrize("world,rank,root", [(2, 0, 0), (3, 1, 1), (4, 3, 1), (4, 0, 2)])
+@pytest.mark.parametrize(
+    "world,rank,root", [(2, 0, 0), (3, 1, 1), (4, 3, 1), (4, 0, 2)]
+)
 def test_alltoall_grouped_pointer_arithmetic(world, rank, root):
     env, pg, adapter, rec, ranks, _entries = make_cluster_pg(world, rank)
     chunk = 2
@@ -1287,8 +1322,6 @@ def test_alltoall_grouped_pointer_arithmetic(world, rank, root):
     send = env.arr((size,), np.int32, ptr=send_base)
     recv = env.arr((size,), np.int32, ptr=recv_base)
     stream = env.cupy.cuda.Stream(ptr=0x777, device_id=0)
-    import xoscar.collective.tests.test_nccl_mock as this_mod
-
     # validate_stream needs utils.cupy to be the same fake module class
     mp = pytest.MonkeyPatch()
     mp.setattr(collective_utils, "cupy", env.cupy)
@@ -1348,11 +1381,17 @@ def test_alltoall_multi_dimensional_and_validation():
 
     rec.clear()
     with pytest.raises(ValueError):  # size not divisible by P
-        pg.alltoall(env.arr((5,), np.float32, ptr=0x3000), env.arr((5,), np.float32, ptr=0x4000))
+        pg.alltoall(
+            env.arr((5,), np.float32, ptr=0x3000), env.arr((5,), np.float32, ptr=0x4000)
+        )
     with pytest.raises(ValueError):  # mismatched sizes
-        pg.alltoall(env.arr((6,), np.float32, ptr=0x3000), env.arr((3,), np.float32, ptr=0x4000))
+        pg.alltoall(
+            env.arr((6,), np.float32, ptr=0x3000), env.arr((3,), np.float32, ptr=0x4000)
+        )
     with pytest.raises(TypeError):  # dtype mismatch
-        pg.alltoall(env.arr((6,), np.float32, ptr=0x3000), env.arr((6,), np.int32, ptr=0x4000))
+        pg.alltoall(
+            env.arr((6,), np.float32, ptr=0x3000), env.arr((6,), np.int32, ptr=0x4000)
+        )
     with pytest.raises(TypeError):  # complex not supported (T17d)
         pg.alltoall(
             env.arr((6,), np.complex64, ptr=0x3000),
@@ -1382,7 +1421,11 @@ def test_alltoall_native_vs_grouped_mode_switch(monkeypatch):
     pg_native.alltoall(s, r, mode="grouped")
     kinds = adapter_kinds(rec_native)
     assert kinds[0] == "group_start" and kinds[-1] == "group_end"
-    assert "all_to_all" not in kinds and kinds.count("send") == 2 and kinds.count("recv") == 2
+    assert (
+        "all_to_all" not in kinds
+        and kinds.count("send") == 2
+        and kinds.count("recv") == 2
+    )
 
     # adapter WITHOUT native alltoall: auto -> grouped; native -> clear error
     env2, pg_plain, adapter_plain, rec_plain, _r2, _e2 = make_cluster_pg(3, 1)
@@ -1402,7 +1445,8 @@ def test_alltoall_native_vs_grouped_mode_switch(monkeypatch):
             3, 1, supports_native_alltoall=True
         )
         pg_env.alltoall(
-            env3.arr((6,), np.float32, ptr=0x1000), env3.arr((6,), np.float32, ptr=0x2000)
+            env3.arr((6,), np.float32, ptr=0x1000),
+            env3.arr((6,), np.float32, ptr=0x2000),
         )
         assert adapter_kinds(rec_env)[0] == "group_start"
         mp.setenv(NCCL_ALLTOALL_MODE_ENV_KEY, "bogus")
@@ -1416,9 +1460,7 @@ def test_alltoall_grouped_exception_safety_and_failed_group_recovery():
     # 1) mid-enqueue failure: groupEnd still called once, original exception
     #    preserved, group marked failed, abort attempted, subsequent ops refuse.
     boom = RuntimeError("send enqueue boom")
-    env, pg, adapter, rec, _r, _e = make_cluster_pg(
-        3, 1, fail_on={"send": (2, boom)}
-    )
+    env, pg, adapter, rec, _r, _e = make_cluster_pg(3, 1, fail_on={"send": (2, boom)})
     s = env.arr((6,), np.float32, ptr=0x1000)
     r = env.arr((6,), np.float32, ptr=0x2000)
     with pytest.raises(RuntimeError) as excinfo:
@@ -1464,7 +1506,9 @@ def test_alltoall_grouped_exception_safety_and_failed_group_recovery():
         pg3.alltoall(env3.arr((6,), ptr=0x1000), env3.arr((6,), ptr=0x2000))
     assert excinfo.value is body_boom
     notes = getattr(excinfo.value, "__notes__", [])
-    assert any("groupEnd also failed" in note and "end boom too" in note for note in notes)
+    assert any(
+        "groupEnd also failed" in note and "end boom too" in note for note in notes
+    )
     assert adapter3.group_start_calls == 1 and adapter3.group_end_calls == 1
     assert adapter3.abort_calls == 1 and pg3.failed
 
@@ -1480,9 +1524,7 @@ def test_alltoall_grouped_exception_safety_and_failed_group_recovery():
     assert adapter4.abort_calls == 1 and pg4.failed
 
     # 5) adapter without grouping support still executes p2p calls ungrouped
-    env5, pg5, adapter5, rec5, _r5, _e5 = make_cluster_pg(
-        3, 1, supports_group=False
-    )
+    env5, pg5, adapter5, rec5, _r5, _e5 = make_cluster_pg(3, 1, supports_group=False)
     pg5.alltoall(env5.arr((6,), ptr=0x1000), env5.arr((6,), ptr=0x2000))
     kinds = adapter_kinds(rec5)
     assert "group_start" not in kinds and "group_end" not in kinds
@@ -1529,9 +1571,14 @@ def test_nccl_argument_policy_errors_before_enqueue():
 
     # unsupported dtype / op combos fail with zero enqueue
     with pytest.raises(TypeError):
-        pg.allreduce(env.arr((4,), np.complex64, ptr=0x1000), env.arr((4,), np.complex64, ptr=0x2000))
+        pg.allreduce(
+            env.arr((4,), np.complex64, ptr=0x1000),
+            env.arr((4,), np.complex64, ptr=0x2000),
+        )
     with pytest.raises(TypeError):
-        pg.allreduce(env.arr((4,), np.bool_, ptr=0x1000), env.arr((4,), np.bool_, ptr=0x2000))
+        pg.allreduce(
+            env.arr((4,), np.bool_, ptr=0x1000), env.arr((4,), np.bool_, ptr=0x2000)
+        )
     with pytest.raises(NotImplementedError):
         pg.allreduce(s, r, op=CollectiveReduceOp.BAND)
     with pytest.raises(NotImplementedError):
@@ -1571,9 +1618,7 @@ def test_eight_ops_default_and_subgroup_use_same_adapter_path():
     # world=4; default group ranks 0..3; subgroup global_ranks=[1,3] (2 ranks).
     ranks, store = make_cluster(4, timeout=2.0)
     # Build the two PGs per participant explicitly with RecordingAdapters.
-    default_list = make_pgs(
-        ranks, group_name="default", global_ranks=(0, 1, 2, 3)
-    )
+    default_list = make_pgs(ranks, group_name="default", global_ranks=(0, 1, 2, 3))
     default_entries = {env.rank: entry for env, entry in zip(ranks, default_list)}
     sub_list = make_pgs(
         [ranks[1], ranks[3]],
@@ -1616,11 +1661,17 @@ def test_eight_ops_default_and_subgroup_use_same_adapter_path():
         pg.allgather(send, m.arr((world * n,), np.float32, ptr=0x30000))
         out["allgather"] = [e["kind"] for e in rec.events]
         rec.clear()
-        pg.reduce_scatter(m.arr((world * n,), np.float32, ptr=0x40000), m.arr((n,), np.float32, ptr=0x50000), [n] * world)
+        pg.reduce_scatter(
+            m.arr((world * n,), np.float32, ptr=0x40000),
+            m.arr((n,), np.float32, ptr=0x50000),
+            [n] * world,
+        )
         out["reduce_scatter"] = [e["kind"] for e in rec.events]
         rec.clear()
         if is_root:
-            plan = [m.arr((n,), np.float32, ptr=0x60000 + i * n * 4) for i in range(world)]
+            plan = [
+                m.arr((n,), np.float32, ptr=0x60000 + i * n * 4) for i in range(world)
+            ]
         else:
             plan = None
         pg.scatter(plan, m.arr((n,), np.float32, ptr=0x70000), root=root)
@@ -1633,7 +1684,10 @@ def test_eight_ops_default_and_subgroup_use_same_adapter_path():
         pg.gather(m.arr((n,), np.float32, ptr=0x90000), rbuf, root=root)
         out["gather"] = [e["kind"] for e in rec.events]
         rec.clear()
-        pg.alltoall(m.arr((world * n,), np.float32, ptr=0xA0000), m.arr((world * n,), np.float32, ptr=0xB0000))
+        pg.alltoall(
+            m.arr((world * n,), np.float32, ptr=0xA0000),
+            m.arr((world * n,), np.float32, ptr=0xB0000),
+        )
         out["alltoall"] = [e["kind"] for e in rec.events]
         return out
 
@@ -1666,10 +1720,18 @@ def test_eight_ops_default_and_subgroup_use_same_adapter_path():
         pg.allgather(send, m.arr((world * n,), np.float32, ptr=0x30000))
         out["allgather"] = [e["kind"] for e in rec.events]
         rec.clear()
-        pg.reduce_scatter(m.arr((world * n,), np.float32, ptr=0x40000), m.arr((n,), np.float32, ptr=0x50000), [n] * world)
+        pg.reduce_scatter(
+            m.arr((world * n,), np.float32, ptr=0x40000),
+            m.arr((n,), np.float32, ptr=0x50000),
+            [n] * world,
+        )
         out["reduce_scatter"] = [e["kind"] for e in rec.events]
         rec.clear()
-        plan = [m.arr((n,), np.float32, ptr=0x60000 + i * n * 4) for i in range(world)] if is_root else None
+        plan = (
+            [m.arr((n,), np.float32, ptr=0x60000 + i * n * 4) for i in range(world)]
+            if is_root
+            else None
+        )
         pg.scatter(plan, m.arr((n,), np.float32, ptr=0x70000), root=root)
         out["scatter"] = [e["kind"] for e in rec.events]
         rec.clear()
@@ -1677,17 +1739,30 @@ def test_eight_ops_default_and_subgroup_use_same_adapter_path():
         pg.gather(m.arr((n,), np.float32, ptr=0x90000), rbuf, root=root)
         out["gather"] = [e["kind"] for e in rec.events]
         rec.clear()
-        pg.alltoall(m.arr((world * n,), np.float32, ptr=0xA0000), m.arr((world * n,), np.float32, ptr=0xB0000))
+        pg.alltoall(
+            m.arr((world * n,), np.float32, ptr=0xA0000),
+            m.arr((world * n,), np.float32, ptr=0xB0000),
+        )
         out["alltoall"] = [e["kind"] for e in rec.events]
         return out
 
     # global rank 1: root=1 in default (world=4), root=0 in subgroup (world=2)
     default_as_root = run_all_ops_root(ranks[1], default_entries[1][0], world=4, root=1)
     subgroup_as_root = run_all_ops_root(ranks[1], sub_entries[1][0], world=2, root=0)
-    assert set(default_as_root) == set(subgroup_as_root) == {
-        "allreduce", "reduce", "broadcast", "allgather", "reduce_scatter",
-        "scatter", "gather", "alltoall",
-    }
+    assert (
+        set(default_as_root)
+        == set(subgroup_as_root)
+        == {
+            "allreduce",
+            "reduce",
+            "broadcast",
+            "allgather",
+            "reduce_scatter",
+            "scatter",
+            "gather",
+            "alltoall",
+        }
+    )
     for op in default_as_root:
         dk = default_as_root[op]
         sk = subgroup_as_root[op]
@@ -1782,7 +1857,12 @@ def _store_record(proxy):
         "get": list(proxy.get_calls),
         "check": [list(keys) for keys in proxy.check_calls],
         "wait": [
-            {"keys": list(keys), "timeout": (t.total_seconds() if isinstance(t, datetime.timedelta) else t)}
+            {
+                "keys": list(keys),
+                "timeout": (
+                    t.total_seconds() if isinstance(t, datetime.timedelta) else t
+                ),
+            }
             for keys, t in proxy.wait_calls
         ],
     }
@@ -1814,15 +1894,12 @@ def _exchange_worker(
     from xoscar.collective.process_group import ProcessGroupNCCL  # noqa: F401
     from xoscar.collective.session import (
         CollectiveSession,
+        StoreTimeoutError,
         create_host_store,
         group_name_for,
         member_fingerprint,
-        StoreTimeoutError,
     )
-    from xoscar.collective.tests._nccl_mock import (
-        FakeCupyArray,
-        RecordingStore,
-    )
+    from xoscar.collective.tests._nccl_mock import FakeCupyArray, RecordingStore
 
     def sync(timeout=180.0):
         # Keep ranks in lockstep: WSL spawn/import can differ by many seconds
@@ -1945,11 +2022,11 @@ def _exchange_worker(
                 "default": default_info,
                 "subgroups": subgroups,
                 "group_names": session.group_names(),
-                "generation_12": session.tracked_generation(
-                    group_name_for("nccl", (1, 2))
-                )
-                if scenario == "subgroup3"
-                else None,
+                "generation_12": (
+                    session.tracked_generation(group_name_for("nccl", (1, 2)))
+                    if scenario == "subgroup3"
+                    else None
+                ),
                 "fingerprints": {
                     "default": member_fingerprint(tuple(range(world))),
                     "12": member_fingerprint((1, 2)),
@@ -2045,14 +2122,26 @@ def test_real_tcpstore_2rank_default_id_exchange():
     # R01/R02: coordinator writes token/meta/join0/ID/decision; member writes
     # only its unique join request and reads token/meta/ID/decision via non-
     # blocking checks + byte reads (no ready/go keys, no timed wait on keys).
-    for key in (token_key, tprefix + "meta", tprefix + "join/0", id_key, tprefix + "decision"):
+    for key in (
+        token_key,
+        tprefix + "meta",
+        tprefix + "join/0",
+        id_key,
+        tprefix + "decision",
+    ):
         assert key in r0["store"]["set_keys"], key
     assert tprefix + "join/1" in r1["store"]["set_keys"]
     for key in (token_key, tprefix + "meta", id_key, tprefix + "decision"):
         assert key in r1["store"]["get"], key
     assert any(tprefix + "join/1" in k for k in r0["store"]["get"])
-    assert not any(k.endswith("/go") or "/ready/" in k for k in r0["store"]["set_keys"] + r1["store"]["set_keys"])
-    assert not any(k.endswith("/go") or "/ready/" in k for k in r0["store"]["get"] + r1["store"]["get"])
+    assert not any(
+        k.endswith("/go") or "/ready/" in k
+        for k in r0["store"]["set_keys"] + r1["store"]["set_keys"]
+    )
+    assert not any(
+        k.endswith("/go") or "/ready/" in k
+        for k in r0["store"]["get"] + r1["store"]["get"]
+    )
     assert "xoscar/session/nonce" in r0["store"]["set_keys"]
     assert "xoscar/session/nonce" not in r1["store"]["set_keys"]
     assert r0["nccl_allreduce_count"] == 1 and r1["nccl_allreduce_count"] == 1
@@ -2066,9 +2155,19 @@ def test_real_tcpstore_3rank_subgroup_identity_and_nonmember_isolation():
     assert r0["nonce"] == r1["nonce"] == r2["nonce"]
 
     # default group: 3 ranks, distinct group ranks
-    assert [r0["default"]["pg_rank"], r1["default"]["pg_rank"], r2["default"]["pg_rank"]] == [0, 1, 2]
-    assert r0["default"]["comm_id"] == r1["default"]["comm_id"] == r2["default"]["comm_id"]
-    assert [r0["default"]["comm_rank"], r1["default"]["comm_rank"], r2["default"]["comm_rank"]] == [0, 1, 2]
+    assert [
+        r0["default"]["pg_rank"],
+        r1["default"]["pg_rank"],
+        r2["default"]["pg_rank"],
+    ] == [0, 1, 2]
+    assert (
+        r0["default"]["comm_id"] == r1["default"]["comm_id"] == r2["default"]["comm_id"]
+    )
+    assert [
+        r0["default"]["comm_rank"],
+        r1["default"]["comm_rank"],
+        r2["default"]["comm_rank"],
+    ] == [0, 1, 2]
     assert all(r["default"]["adapter_size"] == 3 for r in (r0, r1, r2))
     default_prefix = f"xoscar/{nonce}/nccl/{member_fingerprint((0, 1, 2))}/t"
     default_key = next(
@@ -2077,7 +2176,10 @@ def test_real_tcpstore_3rank_subgroup_identity_and_nonmember_isolation():
         if k.startswith(default_prefix) and k.endswith("/nccl_id")
     )
     assert r0["store"]["set_keys"].count(default_key) == 1
-    assert default_key not in r1["store"]["set_keys"] and default_key not in r2["store"]["set_keys"]
+    assert (
+        default_key not in r1["store"]["set_keys"]
+        and default_key not in r2["store"]["set_keys"]
+    )
 
     # subgroup [1, 2]: global 1 -> group rank 0 (publisher), global 2 -> rank 1;
     # global 0 is a non-member: None and no key access.
@@ -2095,8 +2197,16 @@ def test_real_tcpstore_3rank_subgroup_identity_and_nonmember_isolation():
     )
     for r in (r0, r1, r2):
         sg = r["subgroups"]
-        assert sg["[1, 2]"]["name"] is None if r["rank"] == 0 else sg["[1, 2]"]["name"] is not None
-        assert sg["[0, 2]"]["name"] is None if r["rank"] == 1 else sg["[0, 2]"]["name"] is not None
+        assert (
+            sg["[1, 2]"]["name"] is None
+            if r["rank"] == 0
+            else sg["[1, 2]"]["name"] is not None
+        )
+        assert (
+            sg["[0, 2]"]["name"] is None
+            if r["rank"] == 1
+            else sg["[0, 2]"]["name"] is not None
+        )
     s12_1 = r1["subgroups"]["[1, 2]"]
     s12_2 = r2["subgroups"]["[1, 2]"]
     assert s12_1["name"] == s12_2["name"] and s12_1["name"] is not None
@@ -2116,7 +2226,9 @@ def test_real_tcpstore_3rank_subgroup_identity_and_nonmember_isolation():
     # store records for [1,2]: coordinator writes the ID; the member reads it
     # after reading the commit decision; non-members touch no subgroup key.
     assert r1["store"]["set_keys"].count(key_12) == 1
-    assert key_12 not in r2["store"]["set_keys"] and key_12 not in r0["store"]["set_keys"]
+    assert (
+        key_12 not in r2["store"]["set_keys"] and key_12 not in r0["store"]["set_keys"]
+    )
     assert key_12 in r2["store"]["get"]
     assert any(key_12 in keys for keys in r2["store"]["check"])
     assert key_12 not in r1["store"]["get"]
@@ -2151,7 +2263,9 @@ def test_real_tcpstore_3rank_subgroup_identity_and_nonmember_isolation():
         r2["default"]["comm_id"],
     )
     assert r0["store"]["set_keys"].count(key_02) == 1
-    assert key_02 not in r2["store"]["set_keys"] and key_02 not in r1["store"]["set_keys"]
+    assert (
+        key_02 not in r2["store"]["set_keys"] and key_02 not in r1["store"]["set_keys"]
+    )
     assert key_02 in r2["store"]["get"]
     assert any(key_02 in keys for keys in r2["store"]["check"])
     # non-member global 1 never touches [0,2]

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from enum import IntEnum
-from typing import Any, Dict, Optional, Type
+from typing import Any, Dict, Type
 
 import numpy as np
 
@@ -176,6 +176,7 @@ def __getattr__(name: str) -> Any:
     created only when CuPy was installed.  They are now resolved on first
     access so importing this module never requires CuPy/NCCL.
     """
+    value: Any
     if name == "TypeMappingNCCL":
         _, nccl = load_cupy_nccl()
         value = nccl_dtype_map(nccl)

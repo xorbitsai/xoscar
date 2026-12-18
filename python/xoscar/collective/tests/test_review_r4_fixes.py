@@ -47,19 +47,9 @@ import pytest
 from .. import utils as collective_utils
 from .. import xoscar_pygloo as xp
 from ..common import CollectiveReduceOp
-from ..session import (
-    CollectiveSession,
-    StoreTimeoutError,
-    create_host_store,
-    store_check,
-    store_set_bytes,
-)
+from ..session import CollectiveSession, create_host_store, store_check, store_set_bytes
 from ._helpers import find_free_port
-from ._nccl_mock import (
-    FakeStore,
-    NativeBytesFakeStore,
-    RecordingStore,
-)
+from ._nccl_mock import NativeBytesFakeStore, RecordingStore
 from .test_nccl_mock import (
     MockRank,
     _run_concurrent,
@@ -358,7 +348,9 @@ def test_q01_lost_commit_response_real_tcpstore(
                 assert server.compare_set_calls >= 2, server.compare_set_calls
         if mode in ("apply", "noapply", "delay"):
             assert server.commit_drops == 1, server.commit_drops
-            assert server.compare_set_calls == 1 or (not expect_ok), server.compare_set_calls
+            assert server.compare_set_calls == 1 or (
+                not expect_ok
+            ), server.compare_set_calls
         if stop:
             assert server.accepting is False
             # both failed; coordinator could not recover, members did NOT enter
@@ -404,9 +396,9 @@ def test_q02_preparation_failure_propagates_same_reason_boundedly():
     # A terminal aborted attempt record exists under a PUBLISHED token.
     nonce = ranks[0].session.nonce
     fp = member_fingerprint((0, 1))
-    token = bytes(
-        store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]
-    ).decode("ascii")
+    token = bytes(store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]).decode(
+        "ascii"
+    )
     decision = json.loads(
         store.data[f"xoscar/{nonce}/nccl/{fp}/t{token}/decision"].decode("utf-8")
     )
@@ -528,7 +520,9 @@ def test_q02_late_member_first_call_can_join_waiting_retry():
     assert not t0.is_alive()
     assert outcome["a"] is not None and outcome["a"][0] == "StoreTimeoutError", outcome
     assert r1["out"][0] == "ok", r1
-    assert isinstance(outcome["b"], object) and not isinstance(outcome["b"], tuple), outcome["b"]
+    assert isinstance(outcome["b"], object) and not isinstance(
+        outcome["b"], tuple
+    ), outcome["b"]
     assert outcome["b"].adapter.comm_id == r1["pg"].adapter.comm_id
     for env in ranks:
         assert len(env.recorder.of("nccl_init")) == 1
@@ -663,9 +657,7 @@ def test_q03_accepted_executor_work_drains_while_new_work_is_rejected():
         loop_thread = threading.Thread(target=main_loop.run_forever, daemon=True)
         loop_thread.start()
         try:
-            fut = asyncio.run_coroutine_threadsafe(
-                pg.run_async(slow), main_loop
-            )
+            fut = asyncio.run_coroutine_threadsafe(pg.run_async(slow), main_loop)
             assert started.wait(2.0)
             close_out = {}
 
@@ -815,7 +807,7 @@ def test_q05_wait_releases_store_lock_for_same_store_writer():
         assert client.get_bytes("hello", timeout_ms=200) == b"written-during-wait"
     finally:
         client = None
-        server = None
+        server = None  # noqa: F841
         import gc
 
         gc.collect()
@@ -850,14 +842,14 @@ def test_q05_infinite_wait_does_not_block_same_store_writer():
         assert out["wait"][1] < 0.5, out
     finally:
         client = None
-        server = None
+        server = None  # noqa: F841
         import gc
 
         gc.collect()
 
 
 def test_q05_control_write_lock_wait_is_bounded():
-    from .test_review_r2_store import _GatedGetServer, _gated_store
+    from .test_review_r2_store import _gated_store, _GatedGetServer
 
     server = _GatedGetServer()
     store = None
@@ -967,25 +959,17 @@ def test_q06_repeated_group_creation_and_drop_keeps_records_bounded():
     # 3 ranks: [0,1] is a real subgroup distinct from the 3-rank default group.
     ranks, store = make_cluster(3, timeout=1.0)
     try:
-        _run_concurrent(
-            [lambda e=e: e.session.create_default_group() for e in ranks]
-        )
+        _run_concurrent([lambda e=e: e.session.create_default_group() for e in ranks])
         baseline = len(store.data)
         assert baseline > 0
         sub_name = group_name_for("nccl", (0, 1))
         for i in range(25):
             created = _run_concurrent(
-                [
-                    lambda e=e: e.session.create_subgroup([0, 1])
-                    for e in ranks
-                ]
+                [lambda e=e: e.session.create_subgroup([0, 1]) for e in ranks]
             )
             assert created == [sub_name, sub_name, None], (i, created)
             res = _run_concurrent(
-                [
-                    lambda e=e: e.session.drop(sub_name, timeout=1.0)
-                    for e in ranks[:2]
-                ]
+                [lambda e=e: e.session.drop(sub_name, timeout=1.0) for e in ranks[:2]]
             )
             assert res == [True, True], (i, res)
         final = len(store.data)
@@ -995,7 +979,7 @@ def test_q06_repeated_group_creation_and_drop_keeps_records_bounded():
         fp = member_fingerprint((0, 1))
         prefix = f"xoscar/{nonce}/nccl/{fp}/t"
         tokens = {
-            k[len(prefix):].split("/", 1)[0]
+            k[len(prefix) :].split("/", 1)[0]
             for k in store.data
             if k.startswith(prefix)
         }

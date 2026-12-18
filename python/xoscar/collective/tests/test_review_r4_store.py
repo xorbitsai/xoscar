@@ -31,12 +31,7 @@ from datetime import timedelta
 import pytest
 
 from .. import xoscar_pygloo as xp
-from ..session import (
-    create_host_store,
-    store_check,
-    store_get_bytes,
-)
-
+from ..session import create_host_store, store_check
 
 # QueryType opcodes on the TCPStore wire (see tcp_store.cpp).
 QT_SET = 0
@@ -155,9 +150,7 @@ class _WireStoreServer:
         self.conns = []
         self.threads = []
         self._next_conn_id = 0
-        self.accept_thread = threading.Thread(
-            target=self._accept_loop, daemon=True
-        )
+        self.accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self.accept_thread.start()
 
     # -- wire helpers -----------------------------------------------------
@@ -454,9 +447,7 @@ def _wire_pair(timeout=5.0):
     server = _WireStoreServer()
     store = None
     try:
-        store = _raw_store(
-            server.port, is_server=False, num_workers=1, timeout=timeout
-        )
+        store = _raw_store(server.port, is_server=False, num_workers=1, timeout=timeout)
         yield server, store
     finally:
         store = None
@@ -475,10 +466,7 @@ def _assert_non_timeout_error(exc_info, *, mentions=()):
 DECISION = "xoscar/nonce-r4/attempt/gloo/fp0123456789abcdef/decision"
 PREFIXED_DECISION = b"/" + DECISION.encode("ascii")
 OPEN = b'{"decision":"open","token":"tok-1"}'
-COMMIT = (
-    b'{"decision":"commit","joins":{"0":"req-0","1":"req-1"},'
-    b'"token":"tok-1"}'
-)
+COMMIT = b'{"decision":"commit","joins":{"0":"req-0","1":"req-1"},' b'"token":"tok-1"}'
 
 
 # ---------------------------------------------------------------------------
@@ -563,9 +551,7 @@ def test_q01_lost_compare_set_reply_without_apply_returns_open_and_can_commit():
         assert server.counts["compare_set"] == 1
 
         # Explicit retry on the recovered connection succeeds and is visible.
-        assert (
-            store.compare_set(DECISION, OPEN, COMMIT, timeout_ms=500) == COMMIT
-        )
+        assert store.compare_set(DECISION, OPEN, COMMIT, timeout_ms=500) == COMMIT
         assert server.counts["compare_set"] == 2
         assert store.get_bytes(DECISION, timeout_ms=500) == COMMIT
         assert server.counts["add"] == 1
@@ -585,9 +571,7 @@ def test_q01_late_old_get_response_never_read_by_recovery():
         with pytest.raises(RuntimeError) as excinfo:
             store.get_bytes("late/value", timeout_ms=80)
         elapsed = time.monotonic() - t0
-        message = _assert_non_timeout_error(
-            excinfo, mentions=("GET", "deadline")
-        )
+        message = _assert_non_timeout_error(excinfo, mentions=("GET", "deadline"))
         assert "80" in message, message
         assert 0.05 <= elapsed < 0.5, elapsed
         assert server.get_started.is_set()
@@ -600,9 +584,7 @@ def test_q01_late_old_get_response_never_read_by_recovery():
         server.release_get.set()
         time.sleep(0.05)
 
-        assert store.get_recovered("late/value", timeout_ms=500) == (
-            b"NEW-CURRENT"
-        )
+        assert store.get_recovered("late/value", timeout_ms=500) == (b"NEW-CURRENT")
         assert store.get_bytes("late/value", timeout_ms=500) == b"NEW-CURRENT"
 
 
@@ -724,9 +706,7 @@ def test_q01_get_recovered_existing_and_missing_key_on_real_tcpstore(
                 == b"payload-r4"
             )
             # Success installed the fresh connection for normal reads.
-            assert client.get_bytes("existing/r4", timeout_ms=500) == (
-                b"payload-r4"
-            )
+            assert client.get_bytes("existing/r4", timeout_ms=500) == (b"payload-r4")
 
             t0 = time.monotonic()
             with pytest.raises(RuntimeError) as excinfo:
@@ -814,9 +794,7 @@ def test_q04_explicit_get_timeout_drops_connection_while_wait_preserves_healthy(
         with pytest.raises(RuntimeError) as excinfo:
             client.get_bytes("absent/r4", timeout_ms=80)
         get_elapsed = time.monotonic() - t0
-        message = _assert_non_timeout_error(
-            excinfo, mentions=("GET", "deadline")
-        )
+        message = _assert_non_timeout_error(excinfo, mentions=("GET", "deadline"))
         assert "80" in message, message
         assert 0.05 <= get_elapsed < 0.5, get_elapsed
         with pytest.raises(RuntimeError) as excinfo:
@@ -830,9 +808,7 @@ def test_q04_explicit_get_timeout_drops_connection_while_wait_preserves_healthy(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "write_timeout", [None, 1000, timedelta(milliseconds=1000)]
-)
+@pytest.mark.parametrize("write_timeout", [None, 1000, timedelta(milliseconds=1000)])
 def test_q05_wait_does_not_block_same_store_writes(unused_tcp_port, write_timeout):
     """Review repro Q05: thread A waits 360 ms for 'hello'; at ~40 ms thread B
     set_bytes('hello') on the SAME store. B must return quickly (well under
@@ -955,9 +931,7 @@ def test_q05_write_lock_wait_timeout_does_not_touch_other_threads_connection():
             ("SET", lambda: store.set_bytes("x/r4", b"y", timeout_ms=40)),
             (
                 "COMPARE_SET",
-                lambda: store.compare_set(
-                    "x/r4", b"", b"y", timeout_ms=40
-                ),
+                lambda: store.compare_set("x/r4", b"", b"y", timeout_ms=40),
             ),
             ("DELETE_KEY", lambda: store.delete_key("x/r4", timeout_ms=40)),
             (
@@ -970,9 +944,7 @@ def test_q05_write_lock_wait_timeout_does_not_touch_other_threads_connection():
             with pytest.raises(RuntimeError) as excinfo:
                 call()
             elapsed = time.monotonic() - t0
-            message = _assert_non_timeout_error(
-                excinfo, mentions=(rpc, "deadline")
-            )
+            message = _assert_non_timeout_error(excinfo, mentions=(rpc, "deadline"))
             assert "40" in message, message
             assert "in-progress" in message.lower(), message
             assert elapsed < 0.15, (rpc, elapsed)
@@ -1005,9 +977,7 @@ def test_q05_slow_write_with_timeout_fails_bounded_and_drops_connection():
         with pytest.raises(RuntimeError) as excinfo:
             store.set_bytes("big/r4", payload, timeout_ms=5)
         elapsed = time.monotonic() - t0
-        message = _assert_non_timeout_error(
-            excinfo, mentions=("SET", "deadline")
-        )
+        message = _assert_non_timeout_error(excinfo, mentions=("SET", "deadline"))
         assert "5" in message, message
         assert elapsed < 1.5, elapsed
 
@@ -1069,9 +1039,7 @@ def test_q05_delete_key_default_and_explicit_timeout_are_bounded():
         assert "unavailable" in str(excinfo.value).lower()
 
         # A fresh store on the same (now ungated) server sees the deletion.
-        store2 = _raw_store(
-            server.port, is_server=False, num_workers=1, timeout=5.0
-        )
+        store2 = _raw_store(server.port, is_server=False, num_workers=1, timeout=5.0)
         try:
             assert store2.delete_key("gone/r4", timeout_ms=500) is False
         finally:
@@ -1126,9 +1094,7 @@ def test_q05_delete_prefix_default_and_explicit_timeout_are_bounded():
         server.gate_delete_prefix_once = True
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.delete_prefix(
-                "xoscar/n/r4/attempt", timedelta(milliseconds=80)
-            )
+            store.delete_prefix("xoscar/n/r4/attempt", timedelta(milliseconds=80))
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(
             excinfo, mentions=("DELETE_PREFIX", "deadline")
@@ -1172,9 +1138,7 @@ def test_q05_set_bytes_default_timeout_uses_min_store_timeout_and_is_bounded():
         with pytest.raises(RuntimeError) as excinfo:
             store.set_bytes("blocked/r4", b"y")
         elapsed = time.monotonic() - t0
-        message = _assert_non_timeout_error(
-            excinfo, mentions=("SET", "deadline")
-        )
+        message = _assert_non_timeout_error(excinfo, mentions=("SET", "deadline"))
         assert "250" in message, message
         assert "in-progress" in message.lower(), message
         assert 0.15 <= elapsed < 1.0, elapsed
@@ -1201,24 +1165,15 @@ def test_q05_new_write_binding_signatures_accept_timeout_forms(unused_tcp_port):
             assert store.set_bytes("k/r4", b"v", timeout_ms=500) is None
             assert store.set_bytes("k/r4", b"w", timedelta(milliseconds=500)) is None
             assert store.get_bytes("k/r4") == b"w"
+            assert store.compare_set("k/r4", b"w", b"z", timeout_ms=500.0) == b"z"
             assert (
-                store.compare_set("k/r4", b"w", b"z", timeout_ms=500.0) == b"z"
-            )
-            assert (
-                store.compare_set(
-                    "k/r4", b"z", b"q", timedelta(milliseconds=500)
-                )
+                store.compare_set("k/r4", b"z", b"q", timedelta(milliseconds=500))
                 == b"q"
             )
             assert store.delete_key("k/r4", timeout_ms=500) is True
             assert store.delete_key("k/r4", timedelta(milliseconds=500)) is False
             assert store.delete_prefix("no/such/r4", timeout_ms=500) == 0
-            assert (
-                store.delete_prefix(
-                    "no/such/r4", timedelta(milliseconds=500)
-                )
-                == 0
-            )
+            assert store.delete_prefix("no/such/r4", timedelta(milliseconds=500)) == 0
             assert store.set("legacy/r4", list("abc"), timeout_ms=500) is None
             assert store.get("legacy/r4") == list("abc")
             assert store.delete_key("legacy/r4", timeout_ms=500) is True
@@ -1274,25 +1229,25 @@ def test_q06_delete_prefix_real_tcpstore_removes_attempt_tree_and_gloo_keys(
         removed = server.delete_prefix(base, timeout_ms=1000)
         assert isinstance(removed, int) and not isinstance(removed, bool)
         assert removed == 6, removed
-        assert server.check(
-            [
-                base + "/meta",
-                base + "/decision",
-                base + "/current_token",
-                base + "/join/1",
-                gloo_prefix + "/rank0/addr",
-                gloo_prefix + "/rank1/addr",
-            ]
-        ) is False
+        assert (
+            server.check(
+                [
+                    base + "/meta",
+                    base + "/decision",
+                    base + "/current_token",
+                    base + "/join/1",
+                    gloo_prefix + "/rank0/addr",
+                    gloo_prefix + "/rank1/addr",
+                ]
+            )
+            is False
+        )
         assert server.get_bytes(sibling + "/meta") == b"keep-sibling"
         assert server.get_bytes("other/root") == b"keep-other"
 
         # Idempotent: nothing left to delete.
         assert server.delete_prefix(base, timeout_ms=500) == 0
-        assert (
-            server.delete_prefix(base, timeout_ms=timedelta(milliseconds=500))
-            == 0
-        )
+        assert server.delete_prefix(base, timeout_ms=timedelta(milliseconds=500)) == 0
         # Prefix that matches a key exactly is removed too.
         server.set_bytes("exact-prefix", b"x")
         assert server.delete_prefix("exact-prefix", timeout_ms=500) == 1
@@ -1331,15 +1286,10 @@ def test_q06_delete_prefix_stalled_response_is_bounded_and_never_reads_late_repl
             store.get_bytes(sibling[1:].decode(), timeout_ms=200)
         assert "unavailable" in str(excinfo.value).lower()
 
-        store2 = _raw_store(
-            server.port, is_server=False, num_workers=1, timeout=5.0
-        )
+        store2 = _raw_store(server.port, is_server=False, num_workers=1, timeout=5.0)
         try:
             assert (
-                store2.delete_prefix(
-                    "xoscar/n/r4/attempt/gloo/fp", timeout_ms=500
-                )
-                == 0
+                store2.delete_prefix("xoscar/n/r4/attempt/gloo/fp", timeout_ms=500) == 0
             )
             assert store2.get_bytes(sibling[1:].decode(), timeout_ms=500) == b"3"
         finally:

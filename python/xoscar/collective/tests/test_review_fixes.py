@@ -39,10 +39,8 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import math
 import threading
 import time
-from datetime import timedelta
 from types import SimpleNamespace
 
 import numpy as np
@@ -50,7 +48,6 @@ import pytest
 
 from .. import utils as collective_utils
 from .. import xoscar_pygloo as xp
-from ..common import CollectiveReduceOp
 from ..process_group import ProcessGroup, ProcessGroupGloo
 from ..session import CollectiveSession, StoreTimeoutError, resolve_timeout
 from ._helpers import find_free_port, run_ranks
@@ -385,9 +382,7 @@ def test_f03_stream_close_uses_one_shared_deadline_across_events_and_groups():
                 return (type(e).__name__, time.monotonic() - t0)
 
         t0 = time.monotonic()
-        outcomes = _run_concurrent(
-            [lambda env=env: close_one(env) for env in ranks]
-        )
+        outcomes = _run_concurrent([lambda env=env: close_one(env) for env in ranks])
         wall = time.monotonic() - t0
         # One shared deadline: two groups + two streams must not add 3x0.08s.
         assert wall < 0.6, wall
@@ -525,7 +520,9 @@ def test_f05_root_first_and_nonroot_first():
             assert set(decision["joins"]) == {"0", "1"}
             assert decision["joins"]["0"] == store.data[tprefix + "join/0"].decode()
             assert decision["joins"]["1"] == store.data[tprefix + "join/1"].decode()
-            assert not any(k.endswith("/go") or k.endswith("/ready/1") for k in store.data)
+            assert not any(
+                k.endswith("/go") or k.endswith("/ready/1") for k in store.data
+            )
         finally:
             for env in ranks:
                 try:
@@ -560,9 +557,9 @@ def test_f05_missing_nonroot_fails_before_native_init_then_all_members_retry():
         }
         assert len(failed_tokens) == 1
         token0 = next(iter(failed_tokens))
-        assert any(
-            k == f"{prefix}{token0}/error" for k in store.data
-        ), sorted(k for k in store.data if k.startswith(prefix))
+        assert any(k == f"{prefix}{token0}/error" for k in store.data), sorted(
+            k for k in store.data if k.startswith(prefix)
+        )
         assert not any(
             k == f"{prefix}{token0}/go" for k in store.data
         ), "go must not be published for an incomplete member set"
@@ -580,7 +577,6 @@ def test_f05_missing_nonroot_fails_before_native_init_then_all_members_retry():
         pg1 = ranks[1].session.get(name)
         pg2 = ranks[2].session.get(name)
         assert pg1.adapter.comm_id == pg2.adapter.comm_id
-        token1 = pg1.adapter.comm_id
         # new attempt token differs from the failed one
         current = bytes(
             store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]
@@ -631,7 +627,9 @@ def test_f05_nonroot_first_timeout_then_retry_with_diverged_generations():
         send = ranks[1].arr((4,), np.float32, ptr=0x1000)
         recv = ranks[1].arr((4,), np.float32, ptr=0x2000)
         pg1.allreduce(send, recv)
-        assert ranks[1].recorder.of("nccl.allReduce"), "fake communicator saw no allReduce"
+        assert ranks[1].recorder.of(
+            "nccl.allReduce"
+        ), "fake communicator saw no allReduce"
     finally:
         for env in ranks:
             try:
@@ -852,7 +850,12 @@ def test_f07_device_interface_requires_readonly_pointer_strides_device():
     assert ro.__cuda_array_interface__["data"][1] is True
     with pytest.raises(ValueError, match="writable"):
         collective_utils.resolve_buffer(
-            ro, op="allreduce", name="recv_data", backend="nccl", device_id=1, writable=True
+            ro,
+            op="allreduce",
+            name="recv_data",
+            backend="nccl",
+            device_id=1,
+            writable=True,
         )
     # A read-only send buffer is fine.
     s = collective_utils.resolve_buffer(
@@ -977,9 +980,7 @@ def test_f08_default_group_uses_session_timeout_and_subgroup_can_override():
         opts_short.timeout = 0.3
         opts_long = ProcessGroup.Options()
         opts_long.timeout = 1.5
-        names_12 = session_subgroup(
-            None, ranks, [1, 2]
-        )  # no override -> session 5.0
+        names_12 = session_subgroup(None, ranks, [1, 2])  # no override -> session 5.0
         assert names_12[1] == names_12[2]
         assert ranks[1].session.get(names_12[1]).timeout == pytest.approx(5.0)
 
@@ -1040,6 +1041,7 @@ def test_f11_reduce_scatter_non_linux_clear_error_zero_length_noop():
         pg.reduce_scatter(z, z.copy(), [0])
     finally:
         session.close(timeout=2.0)
+
 
 def test_f02_concurrent_close_calls_serialize_and_complete_once():
     """Two concurrent full-session closes must not race store/env clearing."""
@@ -1199,7 +1201,9 @@ def test_b1_standalone_gloo_drain_timeout_keeps_own_session_for_retry():
         # close is a deterministic probe that can complete immediately.
         deadline = time.monotonic() + 5.0
         while pg._executor is not None and pg._executor.worker_alive:
-            assert time.monotonic() < deadline, "worker did not exit after future completion"
+            assert (
+                time.monotonic() < deadline
+            ), "worker did not exit after future completion"
             await asyncio.sleep(0.002)
         # Retry with an exhausted deadline (0.0) after the worker has exited.
         pg.close(timeout=0.0)

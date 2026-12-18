@@ -487,8 +487,8 @@ void TCPStoreMasterDaemon::deletePrefixHandler(int socket) {
         }
         std::vector<uint8_t> oldData = it->second;
         std::vector<uint8_t> newData;
-        sendKeyUpdatesToClients(it->first, WatchResponseType::KEY_DELETED,
-                                oldData, newData);
+        sendKeyUpdatesToClients(
+            it->first, WatchResponseType::KEY_DELETED, oldData, newData);
         it = tcpStore_.erase(it);
         ++numDeleted;
     }
@@ -954,8 +954,8 @@ namespace {
 
 // Round a remaining duration up to whole milliseconds (min 1 ms) for
 // SO_RCVTIMEO / SO_SNDTIMEO.
-inline std::chrono::milliseconds ceilTimeoutMs(
-    std::chrono::steady_clock::duration remaining) {
+inline std::chrono::milliseconds
+ceilTimeoutMs(std::chrono::steady_clock::duration remaining) {
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
     if (std::chrono::duration_cast<std::chrono::steady_clock::duration>(ms)
         < remaining) {
@@ -983,7 +983,8 @@ public:
     // hasDeadline; returns false if the deadline expired first. Throws on
     // transport error. SO_SNDTIMEO is recomputed from the remaining budget
     // before every send and restored afterwards.
-    bool sendRawUntil(const uint8_t *data, size_t length,
+    bool sendRawUntil(const uint8_t *data,
+                      size_t length,
                       std::chrono::steady_clock::time_point deadline,
                       bool hasDeadline);
 
@@ -1001,7 +1002,8 @@ public:
     // before the read completed (the stream is then mid-frame); throws on
     // EOF/transport error. SO_RCVTIMEO is recomputed from the remaining budget
     // before every recv and restored to blocking afterwards.
-    bool receiveExactUntil(uint8_t *buffer, size_t size,
+    bool receiveExactUntil(uint8_t *buffer,
+                           size_t size,
                            std::chrono::steady_clock::time_point deadline,
                            bool hasDeadline);
 
@@ -1010,7 +1012,9 @@ public:
                            std::chrono::steady_clock::time_point deadline,
                            bool hasDeadline) {
         return receiveExactUntil(reinterpret_cast<uint8_t *>(&value),
-                                 sizeof(T), deadline, hasDeadline);
+                                 sizeof(T),
+                                 deadline,
+                                 hasDeadline);
     }
 
     // Reads a length-prefixed byte vector before `deadline`; false means the
@@ -1087,7 +1091,8 @@ void TCPClient::setSendTimeout(std::chrono::milliseconds value) {
                                           sizeof(timeout)));
 }
 
-bool TCPClient::sendRawUntil(const uint8_t *data, size_t length,
+bool TCPClient::sendRawUntil(const uint8_t *data,
+                             size_t length,
                              std::chrono::steady_clock::time_point deadline,
                              bool hasDeadline) {
     size_t sent = 0;
@@ -1115,7 +1120,8 @@ bool TCPClient::sendRawUntil(const uint8_t *data, size_t length,
 #ifdef _WIN32
         const int n = ::send(static_cast<SOCKET>(socket_.handle()),
                              reinterpret_cast<const char *>(data + sent),
-                             static_cast<int>(length - sent), flags);
+                             static_cast<int>(length - sent),
+                             flags);
         if (n == SOCKET_ERROR) {
             const int err = WSAGetLastError();
             if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) {
@@ -1162,8 +1168,10 @@ bool TCPClient::sendRawUntil(const uint8_t *data, size_t length,
 }
 
 bool TCPClient::receiveExactUntil(
-    uint8_t *buffer, size_t size,
-    std::chrono::steady_clock::time_point deadline, bool hasDeadline) {
+    uint8_t *buffer,
+    size_t size,
+    std::chrono::steady_clock::time_point deadline,
+    bool hasDeadline) {
     size_t received = 0;
     auto restore = [this]() noexcept {
         try {
@@ -1185,7 +1193,8 @@ bool TCPClient::receiveExactUntil(
 #ifdef _WIN32
         const int n = ::recv(static_cast<SOCKET>(socket_.handle()),
                              reinterpret_cast<char *>(buffer + received),
-                             static_cast<int>(size - received), 0);
+                             static_cast<int>(size - received),
+                             0);
         if (n == SOCKET_ERROR) {
             const int err = WSAGetLastError();
             if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) {
@@ -1289,7 +1298,8 @@ class SendBuffer {
     }
 
 public:
-    SendBuffer(detail::TCPClient &client, detail::QueryType cmd,
+    SendBuffer(detail::TCPClient &client,
+               detail::QueryType cmd,
                std::chrono::steady_clock::time_point deadline = {},
                bool hasDeadline = false)
         : client(client), deadline_(deadline), hasDeadline_(hasDeadline) {
@@ -1318,8 +1328,8 @@ public:
 
     void flush() {
         if (buffer.size() > 0) {
-            if (!client.sendRawUntil(buffer.data(), buffer.size(), deadline_,
-                                     hasDeadline_)) {
+            if (!client.sendRawUntil(
+                    buffer.data(), buffer.size(), deadline_, hasDeadline_)) {
                 throw detail::DeadlineExceeded();
             }
             buffer.clear();
@@ -1399,7 +1409,8 @@ TCPStore::lockBefore(Clock::time_point deadline, bool hasDeadline) {
 }
 
 template <typename Fn>
-auto TCPStore::runBoundedRpc(const char *rpc, Clock::time_point deadline,
+auto TCPStore::runBoundedRpc(const char *rpc,
+                             Clock::time_point deadline,
                              bool hasDeadline,
                              std::chrono::milliseconds budgetMs,
                              Fn &&readResponse) -> decltype(readResponse()) {
@@ -1498,8 +1509,13 @@ void TCPStore::waitForWorkers() {
                     throw std::runtime_error(
                         waitTimeoutMessage({initKey_}, waitBudget));
                 }
-                doWait({initKey_}, waitDeadline, hasWaitDeadline, waitBudget,
-                       true, "wait", lock);
+                doWait({initKey_},
+                       waitDeadline,
+                       hasWaitDeadline,
+                       waitBudget,
+                       true,
+                       "wait",
+                       lock);
                 const auto recvBudget = defaultReceiveTimeout();
                 const auto recvDeadline = Clock::now() + recvBudget;
                 value = getTCPWithin(initKey_, recvDeadline, true, recvBudget);
@@ -1542,8 +1558,8 @@ void TCPStore::setTCP(const std::string &key,
     }
     try {
         detail::TCPClient &client = requireClient();
-        detail::SendBuffer buffer(client, detail::QueryType::SET, deadline,
-                                  true);
+        detail::SendBuffer buffer(
+            client, detail::QueryType::SET, deadline, true);
         buffer.appendString(keyPrefix_ + key);
         buffer.appendBytes(data);
         buffer.flush();
@@ -1573,8 +1589,8 @@ std::vector<uint8_t>
 TCPStore::compareSet(const std::string &key,
                      const std::vector<uint8_t> &expectedValue,
                      const std::vector<uint8_t> &desiredValue) {
-    return compareSet(key, expectedValue, desiredValue,
-                      defaultReceiveTimeout());
+    return compareSet(
+        key, expectedValue, desiredValue, defaultReceiveTimeout());
 }
 
 std::vector<uint8_t>
@@ -1590,23 +1606,20 @@ TCPStore::compareSet(const std::string &key,
         throw std::runtime_error(
             deadlineExceededLockMessage("COMPARE_SET", budget));
     }
-    return runBoundedRpc("COMPARE_SET", deadline, true, budget,
-                         [&]() {
-                             detail::TCPClient &client = requireClient();
-                             detail::SendBuffer buffer(
-                                 client, detail::QueryType::COMPARE_SET,
-                                 deadline, true);
-                             buffer.appendString(keyPrefix_ + key);
-                             buffer.appendBytes(expectedValue);
-                             buffer.appendBytes(desiredValue);
-                             buffer.flush();
-                             std::vector<std::uint8_t> result;
-                             if (!client.receiveBitsUntil(result, deadline,
-                                                          true)) {
-                                 throw detail::DeadlineExceeded();
-                             }
-                             return result;
-                         });
+    return runBoundedRpc("COMPARE_SET", deadline, true, budget, [&]() {
+        detail::TCPClient &client = requireClient();
+        detail::SendBuffer buffer(
+            client, detail::QueryType::COMPARE_SET, deadline, true);
+        buffer.appendString(keyPrefix_ + key);
+        buffer.appendBytes(expectedValue);
+        buffer.appendBytes(desiredValue);
+        buffer.flush();
+        std::vector<std::uint8_t> result;
+        if (!client.receiveBitsUntil(result, deadline, true)) {
+            throw detail::DeadlineExceeded();
+        }
+        return result;
+    });
 }
 
 std::vector<uint8_t> TCPStore::getTCP(const std::string &key) {
@@ -1619,8 +1632,13 @@ std::vector<uint8_t> TCPStore::getTCP(const std::string &key) {
     if (!lock.owns_lock()) {
         throw std::runtime_error(waitTimeoutMessage({prefixed}, waitBudget));
     }
-    doWait({prefixed}, waitDeadline, hasWaitDeadline, waitBudget, true,
-           "wait", lock);
+    doWait({prefixed},
+           waitDeadline,
+           hasWaitDeadline,
+           waitBudget,
+           true,
+           "wait",
+           lock);
     // Default GET: the key-appearance wait uses the store timeout above; the
     // response receive has its own default bound min(timeout_, 1 s).
     const auto recvBudget = defaultReceiveTimeout();
@@ -1647,12 +1665,13 @@ TCPStore::getTCP(const std::string &key,
 
 std::vector<uint8_t>
 TCPStore::getTCPWithin(const std::string &prefixedKey,
-                       Clock::time_point deadline, bool hasDeadline,
+                       Clock::time_point deadline,
+                       bool hasDeadline,
                        std::chrono::milliseconds budgetMs) {
     return runBoundedRpc("GET", deadline, hasDeadline, budgetMs, [&]() {
         detail::TCPClient &client = requireClient();
-        detail::SendBuffer buffer(client, detail::QueryType::GET, deadline,
-                                  hasDeadline);
+        detail::SendBuffer buffer(
+            client, detail::QueryType::GET, deadline, hasDeadline);
         buffer.appendString(prefixedKey);
         buffer.flush();
         std::vector<std::uint8_t> result;
@@ -1704,8 +1723,8 @@ TCPStore::getRecovered(const std::string &key,
             return std::chrono::milliseconds(1);
         }
         const auto remaining
-            = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - now);
+            = std::chrono::duration_cast<std::chrono::milliseconds>(deadline
+                                                                    - now);
         return std::chrono::milliseconds(
             remaining.count() > 0 ? remaining.count() : 1);
     };
@@ -1721,8 +1740,7 @@ TCPStore::getRecovered(const std::string &key,
             std::string message
                 = deadlineExceededMessage("GET_RECOVERED", budget);
             if (!detail.empty()) {
-                message += "; last error: "
-                           + sanitizeNonDeadlineError(detail);
+                message += "; last error: " + sanitizeNonDeadlineError(detail);
             }
             throw std::runtime_error(message);
         }
@@ -1750,8 +1768,8 @@ TCPStore::getRecovered(const std::string &key,
                 }
                 // The peer may still come back within the remaining budget:
                 // retry a fresh connect after a short, deadline-capped sleep.
-                std::this_thread::sleep_for(std::min(
-                    kRetryInterval, remainingUntilDeadline()));
+                std::this_thread::sleep_for(
+                    std::min(kRetryInterval, remainingUntilDeadline()));
                 continue;
             }
         }
@@ -1761,8 +1779,8 @@ TCPStore::getRecovered(const std::string &key,
         std::vector<uint8_t> result;
         std::string detail;
         try {
-            detail::SendBuffer buffer(*fresh, detail::QueryType::GET,
-                                      deadline, true);
+            detail::SendBuffer buffer(
+                *fresh, detail::QueryType::GET, deadline, true);
             buffer.appendString(prefixed);
             buffer.flush();
             if (!fresh->receiveBitsUntil(result, deadline, true)) {
@@ -1789,8 +1807,8 @@ TCPStore::getRecovered(const std::string &key,
             fresh.reset();
             // A missing key (or a peer that keeps dropping the fresh
             // connection) may wait until the deadline and then fail boundedly.
-            std::this_thread::sleep_for(std::min(
-                kRetryInterval, remainingUntilDeadline()));
+            std::this_thread::sleep_for(
+                std::min(kRetryInterval, remainingUntilDeadline()));
             continue;
         }
 
@@ -1826,23 +1844,19 @@ bool TCPStore::deleteKey(const std::string &key,
         throw std::runtime_error(
             deadlineExceededLockMessage("DELETE_KEY", budget));
     }
-    auto numDeleted = runBoundedRpc("DELETE_KEY", deadline, true, budget,
-                                    [&]() {
-                                        detail::TCPClient &client
-                                            = requireClient();
-                                        detail::SendBuffer buffer(
-                                            client,
-                                            detail::QueryType::DELETE_KEY,
-                                            deadline, true);
-                                        buffer.appendString(keyPrefix_ + key);
-                                        buffer.flush();
-                                        std::int64_t result = 0;
-                                        if (!client.receiveValueUntil(
-                                                result, deadline, true)) {
-                                            throw detail::DeadlineExceeded();
-                                        }
-                                        return result;
-                                    });
+    auto numDeleted
+        = runBoundedRpc("DELETE_KEY", deadline, true, budget, [&]() {
+              detail::TCPClient &client = requireClient();
+              detail::SendBuffer buffer(
+                  client, detail::QueryType::DELETE_KEY, deadline, true);
+              buffer.appendString(keyPrefix_ + key);
+              buffer.flush();
+              std::int64_t result = 0;
+              if (!client.receiveValueUntil(result, deadline, true)) {
+                  throw detail::DeadlineExceeded();
+              }
+              return result;
+          });
     return numDeleted == 1;
 }
 
@@ -1862,8 +1876,8 @@ int64_t TCPStore::deletePrefix(const std::string &prefix,
     }
     return runBoundedRpc("DELETE_PREFIX", deadline, true, budget, [&]() {
         detail::TCPClient &client = requireClient();
-        detail::SendBuffer buffer(client, detail::QueryType::DELETE_PREFIX,
-                                  deadline, true);
+        detail::SendBuffer buffer(
+            client, detail::QueryType::DELETE_PREFIX, deadline, true);
         buffer.appendString(keyPrefix_ + prefix);
         buffer.flush();
         std::int64_t result = 0;
@@ -1879,7 +1893,8 @@ void TCPStore::watchKey(const std::string &key, WatchKeyCallback callback) {
     callbackClient_->setCallback(keyPrefix_ + key, callback);
 }
 
-int64_t TCPStore::incrementValueBy(const std::string &key, int64_t delta,
+int64_t TCPStore::incrementValueBy(const std::string &key,
+                                   int64_t delta,
                                    Clock::time_point deadline,
                                    std::chrono::milliseconds budgetMs) {
     return runBoundedRpc("ADD", deadline, true, budgetMs, [&]() {
@@ -1906,8 +1921,8 @@ int64_t TCPStore::getNumKeys() {
     }
     return runBoundedRpc("GETNUMKEYS", deadline, true, budget, [&]() {
         detail::TCPClient &client = requireClient();
-        detail::SendBuffer buffer(client, detail::QueryType::GETNUMKEYS,
-                                  deadline, true);
+        detail::SendBuffer buffer(
+            client, detail::QueryType::GETNUMKEYS, deadline, true);
         buffer.flush();
         std::int64_t result = 0;
         if (!client.receiveValueUntil(result, deadline, true)) {
@@ -1920,7 +1935,8 @@ int64_t TCPStore::getNumKeys() {
 detail::TCPClient &TCPStore::requireClient() {
     if (!client_) {
         throw std::runtime_error(
-            "TCPStore connection is unavailable: it was closed after an earlier "
+            "TCPStore connection is unavailable: it was closed after an "
+            "earlier "
             "protocol/transport failure; create a new TCPStore to continue");
     }
     return *client_;
@@ -1968,8 +1984,7 @@ bool TCPStore::check(const std::vector<std::string> &keys,
     auto lock = lockBefore(deadline, true);
     if (!lock.owns_lock()) {
         // Another thread owns the connection: do not touch it.
-        throw std::runtime_error(
-            deadlineExceededLockMessage("CHECK", bound));
+        throw std::runtime_error(deadlineExceededLockMessage("CHECK", bound));
     }
     const CheckStatus status = doCheckPrefixed(prefixedKeys, deadline);
     if (status == CheckStatus::Ready || status == CheckStatus::NotReady) {
@@ -1987,21 +2002,20 @@ bool TCPStore::check(const std::vector<std::string> &keys,
     // unusable rather than risk reading that response in a later operation.
     dropClientConnection();
     throw std::runtime_error(
-        "TCPStore CHECK response timeout after "
-        + std::to_string(bound.count())
+        "TCPStore CHECK response timeout after " + std::to_string(bound.count())
         + " ms; the connection was reset and must not be reused");
 }
 
-TCPStore::CheckStatus TCPStore::doCheckPrefixed(
-    const std::vector<std::string> &prefixedKeys,
-    Clock::time_point sliceDeadline) {
+TCPStore::CheckStatus
+TCPStore::doCheckPrefixed(const std::vector<std::string> &prefixedKeys,
+                          Clock::time_point sliceDeadline) {
     // Caller holds activeOpLock_. CHECK is a strict request/response exchange
     // that registers no server-side waiter, so no asynchronous response is
     // left behind (unlike WAIT, whose STOP_WAITING reply has no request id).
     detail::TCPClient &client = requireClient();
 
-    detail::SendBuffer buffer(client, detail::QueryType::CHECK, sliceDeadline,
-                              true);
+    detail::SendBuffer buffer(
+        client, detail::QueryType::CHECK, sliceDeadline, true);
     buffer.appendValue(static_cast<std::uint64_t>(prefixedKeys.size()));
 
     for (const std::string &key : prefixedKeys) {
@@ -2063,8 +2077,10 @@ void TCPStore::wait(const std::vector<std::string> &keys,
 }
 
 void TCPStore::doWait(std::vector<std::string> keys,
-                      Clock::time_point deadline, bool hasDeadline,
-                      std::chrono::milliseconds budgetMs, bool waitStyle,
+                      Clock::time_point deadline,
+                      bool hasDeadline,
+                      std::chrono::milliseconds budgetMs,
+                      bool waitStyle,
                       const char *rpc,
                       std::unique_lock<std::timed_mutex> &lock) {
     // R03: bounded waits must not use the WAIT request. WAIT registers a
@@ -2179,15 +2195,13 @@ void TCPStore::doWait(std::vector<std::string> keys,
                     deadlineExceededMessage(rpc, budgetMs));
             }
             const auto remaining
-                = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - now);
+                = std::chrono::duration_cast<std::chrono::milliseconds>(deadline
+                                                                        - now);
             // Sleep the poll interval, but never sleep past the deadline.
-            const auto sleepFor = remaining < kPollInterval
-                                      ? std::chrono::milliseconds(
-                                            remaining.count() > 0
-                                                ? remaining.count()
-                                                : 1)
-                                      : kPollInterval;
+            const auto sleepFor
+                = remaining < kPollInterval ? std::chrono::milliseconds(
+                      remaining.count() > 0 ? remaining.count() : 1)
+                                            : kPollInterval;
             // R4 Q05: a complete NOT_READY response is on the wire: release
             // the lock before sleeping so same-store writers can proceed.
             lock.unlock();
@@ -2276,37 +2290,39 @@ TCPStore::multiGet(const std::vector<std::string> &keys) {
     const auto waitDeadline = Clock::now() + waitBudget;
     auto lock = lockBefore(waitDeadline, hasWaitDeadline);
     if (!lock.owns_lock()) {
-        throw std::runtime_error(
-            waitTimeoutMessage(prefixedKeys, waitBudget));
+        throw std::runtime_error(waitTimeoutMessage(prefixedKeys, waitBudget));
     }
-    doWait(prefixedKeys, waitDeadline, hasWaitDeadline, waitBudget, true,
-           "wait", lock);
+    doWait(prefixedKeys,
+           waitDeadline,
+           hasWaitDeadline,
+           waitBudget,
+           true,
+           "wait",
+           lock);
 
     const auto recvBudget = defaultReceiveTimeout();
     const auto recvDeadline = Clock::now() + recvBudget;
-    return runBoundedRpc(
-        "MULTI_GET", recvDeadline, true, recvBudget,
-        [&]() {
-            detail::TCPClient &client = requireClient();
-            detail::SendBuffer buffer(client, detail::QueryType::MULTI_GET,
-                                      recvDeadline, true);
-            buffer.appendValue(keys.size());
-            for (auto &key : prefixedKeys) {
-                buffer.appendString(key);
-            }
-            buffer.flush();
+    return runBoundedRpc("MULTI_GET", recvDeadline, true, recvBudget, [&]() {
+        detail::TCPClient &client = requireClient();
+        detail::SendBuffer buffer(
+            client, detail::QueryType::MULTI_GET, recvDeadline, true);
+        buffer.appendValue(keys.size());
+        for (auto &key : prefixedKeys) {
+            buffer.appendString(key);
+        }
+        buffer.flush();
 
-            std::vector<std::vector<uint8_t>> result;
-            result.reserve(keys.size());
-            for (size_t i = 0; i < keys.size(); ++i) {
-                std::vector<std::uint8_t> item;
-                if (!client.receiveBitsUntil(item, recvDeadline, true)) {
-                    throw detail::DeadlineExceeded();
-                }
-                result.emplace_back(std::move(item));
+        std::vector<std::vector<uint8_t>> result;
+        result.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            std::vector<std::uint8_t> item;
+            if (!client.receiveBitsUntil(item, recvDeadline, true)) {
+                throw detail::DeadlineExceeded();
             }
-            return result;
-        });
+            result.emplace_back(std::move(item));
+        }
+        return result;
+    });
 }
 
 void TCPStore::multiSet(const std::vector<std::string> &keys,
@@ -2330,7 +2346,8 @@ void TCPStore::set(const std::string &key, const std::vector<char> &data) {
     set(key, data, defaultReceiveTimeout());
 }
 
-void TCPStore::set(const std::string &key, const std::vector<char> &data,
+void TCPStore::set(const std::string &key,
+                   const std::vector<char> &data,
                    const std::chrono::milliseconds &timeout) {
     std::vector<uint8_t> dataSet(data.begin(), data.end());
     setTCP(key, dataSet, timeout);

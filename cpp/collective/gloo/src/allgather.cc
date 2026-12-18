@@ -27,9 +27,9 @@ void allgather(const std::shared_ptr<gloo::Context> &context,
                intptr_t recvbuf,
                size_t size,
                uint32_t tag) {
-    const size_t total = detail::checkedMul(
-        size, static_cast<size_t>(context->size),
-        "allgather: size * group size");
+    const size_t total = detail::checkedMul(size,
+                                            static_cast<size_t>(context->size),
+                                            "allgather: size * group size");
     detail::checkedElementBytes(total, sizeof(T), "allgather");
     if (size == 0) {
         return;

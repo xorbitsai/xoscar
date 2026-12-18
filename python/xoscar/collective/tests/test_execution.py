@@ -38,11 +38,12 @@ except Exception:  # pragma: no cover - exercised only in unbuilt worktrees
     _spec = importlib.util.spec_from_file_location(
         "_xoscar_execution_standalone", _MODULE_PATH
     )
+    assert _spec is not None
     _mod = importlib.util.module_from_spec(_spec)
     assert _spec.loader is not None
     _spec.loader.exec_module(_mod)
-    SerialExecutor = _mod.SerialExecutor
-    WorkState = _mod.WorkState
+    SerialExecutor = _mod.SerialExecutor  # type: ignore[misc]
+    WorkState = _mod.WorkState  # type: ignore[misc]
 
 
 def _new_executor(factory=None, **kwargs):

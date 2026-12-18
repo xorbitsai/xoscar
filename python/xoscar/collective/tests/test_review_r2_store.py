@@ -46,7 +46,7 @@ def _host_store_pair(port, timeout=2.0):
         yield server, client
     finally:
         client = None
-        server = None
+        server = None  # noqa: F841
         gc.collect()
 
 
@@ -79,9 +79,7 @@ class _FakeCheckServer:
         self.stop = threading.Event()
         self.conns = []
         self.threads = []
-        self.accept_thread = threading.Thread(
-            target=self._accept_loop, daemon=True
-        )
+        self.accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self.accept_thread.start()
 
     @staticmethod
@@ -130,9 +128,7 @@ class _FakeCheckServer:
                 break
             conn.settimeout(0.2)
             self.conns.append(conn)
-            thread = threading.Thread(
-                target=self._handle, args=(conn,), daemon=True
-            )
+            thread = threading.Thread(target=self._handle, args=(conn,), daemon=True)
             self.threads.append(thread)
             thread.start()
 
@@ -552,9 +548,9 @@ def test_gated_wait_retries_check_slices_until_overall_deadline():
         thread.start()
         assert server.check_started.wait(3.0)
         thread.join(0.6)
-        assert not thread.is_alive(), (
-            f"wait(0.25) exceeded its overall deadline: {result.get('out')!r}"
-        )
+        assert (
+            not thread.is_alive()
+        ), f"wait(0.25) exceeded its overall deadline: {result.get('out')!r}"
         kind, message, elapsed = result["out"]
         assert kind == "RuntimeError" and "timed out" in message.lower(), result["out"]
         assert 0.2 <= elapsed < 0.6, elapsed
@@ -599,8 +595,7 @@ def test_check_with_explicit_timeout_is_bounded_and_resets_connection():
         assert server.check_started.wait(3.0)
         thread.join(0.4)
         assert not thread.is_alive(), (
-            f"bounded check() blocked past timeout_ms=80: "
-            f"{result.get('out')!r}"
+            f"bounded check() blocked past timeout_ms=80: " f"{result.get('out')!r}"
         )
         kind, message, elapsed = result["out"]
         assert kind == "RuntimeError", result["out"]
@@ -643,9 +638,9 @@ def test_check_default_bound_uses_store_timeout_and_is_small():
         thread.start()
         assert server.check_started.wait(3.0)
         thread.join(0.8)
-        assert not thread.is_alive(), (
-            f"default check() bound is not small: {result.get('out')!r}"
-        )
+        assert (
+            not thread.is_alive()
+        ), f"default check() bound is not small: {result.get('out')!r}"
         kind, message, elapsed = result["out"]
         assert kind == "RuntimeError", result["out"]
         assert "CHECK" in message and "timed out" not in message.lower(), message
@@ -746,7 +741,9 @@ def test_run_attempt_is_bounded_when_its_native_check_stalls():
 
         thread = threading.Thread(target=member, daemon=True)
         thread.start()
-        assert server.check_started.wait(3.0), "run_attempt never reached the stalled check"
+        assert server.check_started.wait(
+            3.0
+        ), "run_attempt never reached the stalled check"
         thread.join(0.7)
         still_blocked = thread.is_alive()
         if still_blocked:
@@ -803,9 +800,9 @@ def test_gated_get_explicit_timeout_is_bounded_and_resets_connection():
         if still_blocked:
             server.release_get.set()
             thread.join(5.0)
-        assert not still_blocked, (
-            f"get_bytes(timeout_ms=80) blocked past 0.4 s: {result.get('out')!r}"
-        )
+        assert (
+            not still_blocked
+        ), f"get_bytes(timeout_ms=80) blocked past 0.4 s: {result.get('out')!r}"
         kind, message, elapsed = result["out"]
         assert kind == "RuntimeError", result["out"]
         assert "GET" in message, message
@@ -951,9 +948,9 @@ def test_gated_get_default_bound_uses_store_timeout():
         if still_blocked:
             server.release_get.set()
             thread.join(5.0)
-        assert not still_blocked, (
-            f"default GET bound is not finite/small: {result.get('out')!r}"
-        )
+        assert (
+            not still_blocked
+        ), f"default GET bound is not finite/small: {result.get('out')!r}"
         kind, message, elapsed = result["out"]
         assert kind == "RuntimeError", result["out"]
         assert "GET" in message and "timed out" not in message.lower(), message
@@ -1151,9 +1148,9 @@ def test_segmented_gated_get_enforces_total_deadline():
         still_blocked = thread.is_alive()
         if still_blocked:
             thread.join(5.0)
-        assert not still_blocked, (
-            f"segmented GET overran timeout_ms=80: {result.get('out')!r}"
-        )
+        assert (
+            not still_blocked
+        ), f"segmented GET overran timeout_ms=80: {result.get('out')!r}"
         kind, message, elapsed = result["out"]
         assert kind == "RuntimeError", result["out"]
         assert "GET" in message and "80" in message, message
@@ -1261,13 +1258,9 @@ def test_compare_set_atomic_race_and_sequential_mismatch(unused_tcp_port):
 
         def racer(index):
             barrier.wait(timeout=5)
-            results[index] = stores[index].compare_set(
-                "race", b"OPEN", desires[index]
-            )
+            results[index] = stores[index].compare_set("race", b"OPEN", desires[index])
 
-        threads = [
-            threading.Thread(target=racer, args=(index,)) for index in range(2)
-        ]
+        threads = [threading.Thread(target=racer, args=(index,)) for index in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -1368,9 +1361,7 @@ def test_direct_tcpstore_wait_and_check_bindings(unused_tcp_port):
     server = None
     client = None
     try:
-        server = _raw_store(
-            unused_tcp_port, is_server=True, num_workers=1, timeout=0.3
-        )
+        server = _raw_store(unused_tcp_port, is_server=True, num_workers=1, timeout=0.3)
         client = _raw_store(
             unused_tcp_port, is_server=False, num_workers=1, timeout=2.0
         )
@@ -1434,7 +1425,7 @@ def test_direct_tcpstore_wait_and_check_bindings(unused_tcp_port):
             server.wait(["a"], timedelta(seconds=0.03))
     finally:
         client = None
-        server = None
+        server = None  # noqa: F841
         gc.collect()
 
 
@@ -1449,7 +1440,7 @@ def test_transport_error_is_not_reported_as_timeout(unused_tcp_port):
 
         # Destroy the server side: its daemon thread, listener and accepted
         # sockets go away, so the client's connection is now closed.
-        server = None
+        server = None  # noqa: F841
         gc.collect()
 
         with pytest.raises(RuntimeError) as excinfo:
@@ -1471,5 +1462,5 @@ def test_transport_error_is_not_reported_as_timeout(unused_tcp_port):
         assert "timed out" not in str(excinfo.value).lower()
     finally:
         client = None
-        server = None
+        server = None  # noqa: F841
         gc.collect()

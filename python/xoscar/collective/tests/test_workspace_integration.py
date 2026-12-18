@@ -30,11 +30,9 @@ import pytest
 from ... import Actor, actor_ref, create_actor_pool, get_pool_config
 from ...context import get_context
 from ...utils import is_linux
-from ..common import (
-    RENDEZVOUS_MASTER_IP_ENV_KEY,
-    RENDEZVOUS_MASTER_PORT_ENV_KEY,
-)
-from ..core import init_process_group, reduce as reduce_public
+from ..common import RENDEZVOUS_MASTER_IP_ENV_KEY, RENDEZVOUS_MASTER_PORT_ENV_KEY
+from ..core import init_process_group
+from ..core import reduce as reduce_public
 from ..core import reduce_scatter as reduce_scatter_public
 from ..process_group import ProcessGroupGloo
 from ._nccl_mock import free_tcp_port
@@ -177,7 +175,11 @@ class WorkspaceWorker(Actor):
         after = dict(pg.workspace_stats)
         return {
             "rank": self._rank,
-            "recv_ok": bool(np.array_equal(recv_view, expected[offset : offset + counts[self._rank]])),
+            "recv_ok": bool(
+                np.array_equal(
+                    recv_view, expected[offset : offset + counts[self._rank]]
+                )
+            ),
             "send_overwritten": bool(not np.array_equal(send, original)),
             "workspace_allocs_unchanged": after["allocs"] == before["allocs"],
             "workspace_reuses_unchanged": after["reuses"] == before["reuses"],
@@ -305,7 +307,10 @@ async def test_reduce_alternating_sizes_and_dtypes_reuse_workspace_capacity():
         # warmup round and allocates nothing in the following three rounds.
         assert r0["stats_after_repeat"]["allocs"] == 0
         assert r0["allocs_stable"] is True
-        assert r1["allocs_stable"] is True, (r1["stats_after_warmup"], r1["stats_after_repeat"])
+        assert r1["allocs_stable"] is True, (
+            r1["stats_after_warmup"],
+            r1["stats_after_repeat"],
+        )
         assert r1["reuses_grew"] is True
         assert r1["stats_after_repeat"]["allocs"] <= 2  # at most 4 KiB + 16 KiB buffers
         assert r1["stats_after_repeat"]["peak_allocated_bytes"] >= 16 * 1024
@@ -335,7 +340,9 @@ async def test_close_clears_workspace_and_rejects_new_work():
         assert await asyncio.gather(w0.teardown(), w1.teardown()) == [True, True]
 
 
-@pytest.mark.skipif(not is_linux(), reason="Gloo reduce_scatter is only available on Linux")
+@pytest.mark.skipif(
+    not is_linux(), reason="Gloo reduce_scatter is only available on Linux"
+)
 @pytest.mark.asyncio
 async def test_reduce_scatter_workspace_copy_path_and_inplace():
     port = free_tcp_port()

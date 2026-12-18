@@ -88,6 +88,7 @@ class AllreduceAlgorithm(IntEnum):
     ``SUM`` remains ``ReduceOp.SUM`` (this enum is not exported into the
     module namespace).
     """
+
     UNSPECIFIED = 0
     RING = 1
     BCUBE = 2
@@ -100,6 +101,7 @@ class Workspace:
     zero-initialized, and retained after release only while within
     ``max_retain_bytes`` (default 64 MiB) and ``max_buffers`` (default 4).
     """
+
     def __init__(
         self,
         max_retain_bytes: int = 64 * 1024 * 1024,
@@ -111,6 +113,7 @@ class Workspace:
     def max_buffers(self) -> int: ...
     def clear(self) -> None:
         """Release all currently free (unleased) buffers; counters are kept."""
+
     def stats(self) -> Dict[str, int]:
         """Counter snapshot: ``allocs``, ``reuses``, ``releases``,
         ``retained_bytes`` (currently owned buffers, leased + free),
@@ -373,6 +376,7 @@ class rendezvous:
         ) -> None:
             """Create a TCP store (releases the GIL: the constructor may wait
             for workers)."""
+
         def set(
             self,
             key: str,
@@ -391,6 +395,7 @@ class rendezvous:
             expiry does not touch another thread's connection; a send deadline
             expiry or transport error drops the (possibly partial) connection
             and raises a non-timeout ``RuntimeError``."""
+
         def get(
             self,
             key: str,
@@ -417,6 +422,7 @@ class rendezvous:
               "timed out") is raised; later calls raise "connection is
               unavailable".
             """
+
         def set_bytes(
             self,
             key: str,
@@ -437,6 +443,7 @@ class rendezvous:
             partial) or a transport error drops the dirty connection and
             raises a non-timeout ``RuntimeError`` (no lowercase "timed out").
             """
+
         def get_bytes(
             self,
             key: str,
@@ -463,6 +470,7 @@ class rendezvous:
                 read by a later RPC and later calls raise "connection is
                 unavailable".
             """
+
         def get_recovered(
             self,
             key: str,
@@ -494,6 +502,7 @@ class rendezvous:
             thread's connection. Errors are non-timeout ``RuntimeError`` (no
             lowercase "timed out").
             """
+
         def delete_key(
             self,
             key: str,
@@ -509,6 +518,7 @@ class rendezvous:
             a non-timeout ``RuntimeError`` rather than blocking forever; a
             lock-wait expiry does not touch another thread's connection.
             """
+
         def delete_prefix(
             self,
             prefix: str,
@@ -530,6 +540,7 @@ class rendezvous:
             ``min(store timeout, 1000 ms)``. Deadline/transport errors reset
             the connection and raise a non-timeout ``RuntimeError``.
             """
+
         def compare_set(
             self,
             key: str,
@@ -563,7 +574,10 @@ class rendezvous:
             stalled/partial response resets the connection and raises a
             non-timeout ``RuntimeError``.
             """
-        def wait(self, keys: List[str], timeout: Optional[datetime.timedelta] = None) -> None:
+
+        def wait(
+            self, keys: List[str], timeout: Optional[datetime.timedelta] = None
+        ) -> None:
             """Block until all keys exist; optional timeout. Releases the GIL.
 
             Implemented as bounded CHECK polling: a timed-out wait leaves no
@@ -581,6 +595,7 @@ class rendezvous:
             mid-frame), so same-store writers can interleave with a long or
             infinite wait.
             """
+
         def check(
             self,
             keys: List[str],
@@ -626,6 +641,7 @@ class rendezvous:
         out of the native call. Destruction of the adapter drops its reference
         to the wrapped Python object under the GIL.
         """
+
         def __init__(self, real_store_py_object: object) -> None: ...
         def delKeys(self, keys: List[str]) -> None: ...
         def set(self, key: str, data: List[str]) -> None: ...

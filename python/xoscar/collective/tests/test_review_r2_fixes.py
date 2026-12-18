@@ -24,31 +24,22 @@ import json
 import threading
 import time
 from collections import defaultdict
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from .. import process_group as pg_mod
 from .. import utils as collective_utils
-from ..common import CollectiveReduceOp
 from ..core import RankActor
-from ..process_group import ProcessGroup, ProcessGroupGloo
-from ..session import StoreTimeoutError, resolve_timeout
-from ._nccl_mock import FakeStore, RecordingStore
+from ..process_group import ProcessGroup
+from ..session import StoreTimeoutError
 from ._helpers import find_free_port, run_ranks
+from .test_nccl_mock import _run_concurrent as _run_threads
+from .test_nccl_mock import group_name_for, make_cluster, member_fingerprint
 from .test_review_fixes import (
     _basic_nccl_buffers,
     _make_event_mock_cluster,
-    _run_concurrent,
     _standalone_gloo_pg,
-)
-from .test_nccl_mock import (
-    _run_concurrent as _run_threads,
-    group_name_for,
-    make_cluster,
-    member_fingerprint,
-    session_default,
 )
 
 
@@ -60,9 +51,7 @@ def _capture(fn):
 
 
 def _run_capture(functions, timeout=30.0):
-    return _run_threads(
-        [lambda f=fn: _capture(f) for fn in functions], timeout=timeout
-    )
+    return _run_threads([lambda f=fn: _capture(f) for fn in functions], timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -100,9 +89,9 @@ def test_r01_early_member_timeout_before_late_member_does_not_split_commit():
     # decision is commit and contains all three join request ids
     nonce = ranks[0].session.nonce
     fp = member_fingerprint((0, 1, 2))
-    token = bytes(
-        store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]
-    ).decode("ascii")
+    token = bytes(store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]).decode(
+        "ascii"
+    )
     decision = json.loads(
         store.data[f"xoscar/{nonce}/nccl/{fp}/t{token}/decision"].decode()
     )
@@ -204,9 +193,9 @@ def test_r02_absent_member_first_retry_ignores_stale_failed_token():
         store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]
     ).decode("ascii")
     assert (
-        json.loads(
-            store.data[f"xoscar/{nonce}/nccl/{fp}/t{token0}/decision"].decode()
-        )["decision"]
+        json.loads(store.data[f"xoscar/{nonce}/nccl/{fp}/t{token0}/decision"].decode())[
+            "decision"
+        ]
         == "abort"
     )
 
@@ -237,9 +226,9 @@ def test_r02_absent_member_first_retry_ignores_stale_failed_token():
     ).decode("ascii")
     assert token1 != token0
     assert (
-        json.loads(
-            store.data[f"xoscar/{nonce}/nccl/{fp}/t{token1}/decision"].decode()
-        )["decision"]
+        json.loads(store.data[f"xoscar/{nonce}/nccl/{fp}/t{token1}/decision"].decode())[
+            "decision"
+        ]
         == "commit"
     )
     for env in ranks:
@@ -533,7 +522,9 @@ def test_r07_cancel_during_failed_destroy_keeps_retryable_state():
 # ---------------------------------------------------------------------------
 # R10 — PTDS completion events must be per submitting host thread
 # ---------------------------------------------------------------------------
-def test_r10_ptds_completion_events_are_per_thread_not_per_python_singleton(monkeypatch):
+def test_r10_ptds_completion_events_are_per_thread_not_per_python_singleton(
+    monkeypatch,
+):
     ranks, store = _make_event_mock_cluster(1, timeout=2.0, events_complete=False)
     env = ranks[0]
     monkeypatch.setattr(collective_utils, "cupy", env.cupy)

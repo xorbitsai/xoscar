@@ -32,8 +32,7 @@ void scatter(const std::shared_ptr<gloo::Context> &context,
     // on every rank. Gloo's ScatterOptions applies this same per-slice count
     // to every input pointer and to the output buffer.
     detail::checkedElementBytes(size, sizeof(T), "scatter");
-    if (is_root
-        && sendbuf.size() != static_cast<size_t>(context->size)) {
+    if (is_root && sendbuf.size() != static_cast<size_t>(context->size)) {
         throw std::invalid_argument(
             "scatter: root rank " + std::to_string(root)
             + " requires exactly one send buffer per group rank (expected "

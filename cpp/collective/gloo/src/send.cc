@@ -28,8 +28,7 @@ void send(const std::shared_ptr<gloo::Context> &context,
     if (peer < 0 || peer >= context->size) {
         throw std::invalid_argument(
             "send: peer must be a group-local rank in [0, "
-            + std::to_string(context->size) + "), got "
-            + std::to_string(peer));
+            + std::to_string(context->size) + "), got " + std::to_string(peer));
     }
     if (context->rank == peer)
         throw std::runtime_error(

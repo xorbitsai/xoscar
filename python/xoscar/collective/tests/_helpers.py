@@ -505,10 +505,10 @@ def run_ranks(
     deadline = start + float(timeout)
     try:
         for rank in range(world_size):
-            proc = ctx.Process(
+            proc = ctx.Process(  # type: ignore[attr-defined]
                 target=_child_entry,
                 args=(target, rank, port, tuple(args), log_paths[rank], env),
-                name=f"{label or getattr(target, '__name__', 'rank')}-rank{rank}",
+                name=f"{label or getattr(target, '__name__', 'rank')}-rank{rank}",  # type: ignore[arg-type]
                 daemon=True,
             )
             proc.start()
@@ -561,7 +561,7 @@ def run_ranks(
         if failed and check:
             duration_text = round(duration, 2)
             lines = [
-                f"multi-rank run {label or getattr(target, '__name__', target)!r} failed: "
+                f"multi-rank run {label or getattr(target, '__name__', target)!r} failed: "  # type: ignore[arg-type]
                 f"exitcodes={result.exitcodes} timed_out={timed_out} "
                 f"duration={duration_text}s timeout={timeout}s"
             ]

@@ -268,7 +268,10 @@ class AsyncProbeWorker(Actor):
         recv = np.zeros(4, dtype=np.int32)
         task = asyncio.create_task(allreduce_public(send, recv))
         for _ in range(5000):
-            if pg._executor is not None and pg._executor.stats()["states"]["running"] == 1:
+            if (
+                pg._executor is not None
+                and pg._executor.stats()["states"]["running"] == 1
+            ):
                 break
             await asyncio.sleep(0.002)
         else:
@@ -308,7 +311,10 @@ class AsyncProbeWorker(Actor):
         recv = np.zeros(4, dtype=np.int32)
         task = asyncio.create_task(allreduce_public(send, recv))
         for _ in range(5000):
-            if pg._executor is not None and pg._executor.stats()["states"]["running"] == 1:
+            if (
+                pg._executor is not None
+                and pg._executor.stats()["states"]["running"] == 1
+            ):
                 break
             await asyncio.sleep(0.002)
         else:
@@ -335,7 +341,7 @@ class AsyncProbeWorker(Actor):
         hb.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await hb
-        value = await asyncio.wait_for(task, timeout=10.0)
+        await asyncio.wait_for(task, timeout=10.0)
         return {
             "destroyed": destroyed,
             "elapsed": elapsed,
@@ -360,7 +366,10 @@ class AsyncProbeWorker(Actor):
         recv = np.zeros(4, dtype=np.int32)
         task = asyncio.create_task(allreduce_public(send, recv))
         for _ in range(5000):
-            if pg._executor is not None and pg._executor.stats()["states"]["running"] == 1:
+            if (
+                pg._executor is not None
+                and pg._executor.stats()["states"]["running"] == 1
+            ):
                 break
             await asyncio.sleep(0.002)
         else:
@@ -418,9 +427,7 @@ async def _setup_pool(world, port, timeout_env=None):
     if timeout_env is not None:
         for e in envs:
             e["COLLECTIVE_TIMEOUT"] = str(timeout_env)
-    pool = await create_actor_pool(
-        "127.0.0.1", n_process=world, envs=envs
-    )
+    pool = await create_actor_pool("127.0.0.1", n_process=world, envs=envs)
     main_addr = pool.external_address
     config = (await get_pool_config(pool.external_address)).as_dict()
     addrs = [a for a in config["mapping"].keys() if a != main_addr]
@@ -527,7 +534,9 @@ async def test_new_group_blocking_connect_does_not_block_event_loop():
         p0 = time.perf_counter()
         assert await asyncio.wait_for(ping.ping(), timeout=3.0) == "pong"
         ping_elapsed = time.perf_counter() - p0
-        assert ping_elapsed < 0.5, f"ping during blocking new_group took {ping_elapsed:.3f}s"
+        assert (
+            ping_elapsed < 0.5
+        ), f"ping during blocking new_group took {ping_elapsed:.3f}s"
         assert not ng_task.done()
 
         res = await asyncio.wait_for(ng_task, timeout=30.0)
@@ -679,6 +688,7 @@ async def test_full_destroy_waits_for_cancelled_running_call_and_reinit_works():
         r0, r1 = await asyncio.gather(w0.error_then_recover(), w1.error_then_recover())
         assert r0["value"] == 3 and r1["value"] == 3
         assert await asyncio.gather(w0.teardown(), w1.teardown()) == [True, True]
+
 
 @pytest.mark.asyncio
 async def test_destroy_process_group_offloads_drain_and_keeps_actor_responsive():

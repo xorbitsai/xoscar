@@ -14,7 +14,6 @@ limitations under the License. */
 
 #include <collective.h>
 #include <gloo/reduce.h>
-
 #include <memory>
 
 namespace xoscar {
@@ -84,8 +83,8 @@ void reduce_wrapper(const std::shared_ptr<gloo::Context> &context,
         if (size == 0) {
             return;
         }
-        reduce<T>(context, sendbuf, recvbuf, size, fn, root, tag,
-                  workspace.get());
+        reduce<T>(
+            context, sendbuf, recvbuf, size, fn, root, tag, workspace.get());
     });
 }
 

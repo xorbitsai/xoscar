@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+from typing import Mapping
 
 import numpy as np
 import pytest
@@ -69,7 +70,9 @@ except Exception:  # pragma: no cover
     _HAS_VALIDATION = False
 
 try:
-    _ALLREDUCE_PARAMS = inspect.signature(allreduce).parameters
+    _ALLREDUCE_PARAMS: Mapping[str, inspect.Parameter] = inspect.signature(
+        allreduce
+    ).parameters
 except (TypeError, ValueError):  # pragma: no cover
     _ALLREDUCE_PARAMS = {}
 _HAS_ALGORITHM_KW = "algorithm" in _ALLREDUCE_PARAMS

@@ -41,12 +41,7 @@ import numpy as np
 import pytest
 
 from .. import xoscar_pygloo as xp
-from ._gloo_raw import (
-    GLOO_DTYPES,
-    gloo_type,
-    run_ranks,
-    transport_module,
-)
+from ._gloo_raw import GLOO_DTYPES, gloo_type, run_ranks, transport_module
 
 INT32_MAX = 2**31 - 1
 IS_LINUX = sys.platform.startswith("linux")
@@ -94,9 +89,7 @@ def test_reduce_scatter_limit_by_itemsize():
         8: INT32_MAX // 8,
     }
     for itemsize, limit in expected.items():
-        assert xp.gloo_reduce_scatter_max_elements(itemsize) == (
-            INT32_MAX // itemsize
-        )
+        assert xp.gloo_reduce_scatter_max_elements(itemsize) == (INT32_MAX // itemsize)
         assert xp.gloo_reduce_scatter_validate_size(limit, itemsize) is None
         with pytest.raises(ValueError, match="exceeds INT_MAX"):
             xp.gloo_reduce_scatter_validate_size(limit + 1, itemsize)
@@ -207,9 +200,7 @@ class _MemoryStore:
         deadline = time.monotonic() + 20
         while not all(key in self.values for key in keys):
             if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"CustomStore keys were not published: {list(keys)}"
-                )
+                raise TimeoutError(f"CustomStore keys were not published: {list(keys)}")
             time.sleep(0.001)
 
     def del_keys(self, keys):
@@ -264,9 +255,7 @@ def _custom_store_connect_worker(rank, port, mode, release_gil, values, access):
     for r in range(2):
         assert key_prefix + str(r) in values, (rank, prefix, list(values.keys()))
     if key_prefix:
-        assert all(k.startswith(key_prefix) for k in values.keys()), list(
-            values.keys()
-        )
+        assert all(k.startswith(key_prefix) for k in values.keys()), list(values.keys())
 
     # The Python callbacks were really used: this rank wrote its address
     # blob, read and waited for the peer's key, all with the prefix applied.
@@ -441,9 +430,7 @@ def _native_connect_worker(rank, port, release_gil):
     options.numWorkers = 2
     options.timeout = timedelta(seconds=20)
     store = xp.rendezvous.TCPStore("127.0.0.1", options)
-    prefix_store = xp.rendezvous.PrefixStore(
-        f"native-review-{release_gil}", store
-    )
+    prefix_store = xp.rendezvous.PrefixStore(f"native-review-{release_gil}", store)
     device = transport_module().CreateDevice(transport_module().attr("127.0.0.1"))
     context = xp.rendezvous.Context(rank, 2)
     context.setTimeout(timedelta(seconds=20))
@@ -466,9 +453,7 @@ def _native_connect_worker(rank, port, release_gil):
 
 @pytest.mark.parametrize("release_gil", [False, True], ids=["default", "release"])
 def test_native_tcp_store_connect_fullmesh_still_works(release_gil, unused_tcp_port):
-    run_ranks(
-        _native_connect_worker, 2, unused_tcp_port, release_gil, timeout=90
-    )
+    run_ranks(_native_connect_worker, 2, unused_tcp_port, release_gil, timeout=90)
 
 
 if __name__ == "__main__":

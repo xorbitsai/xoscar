@@ -40,11 +40,7 @@ from typing import Any, Dict, Iterable, Optional, Tuple, Union
 import numpy as np
 
 from ...utils import lazy_import
-from ..common import (
-    CollectiveReduceOp,
-    nccl_dtype_map,
-    nccl_reduce_op_map,
-)
+from ..common import CollectiveReduceOp, nccl_dtype_map, nccl_reduce_op_map
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +106,9 @@ def encode_nccl_id(uid: Union[bytes, bytearray, memoryview, Iterable[int]]) -> b
     return _coerce_id_bytes(uid)
 
 
-def decode_nccl_id(payload: Union[bytes, bytearray, memoryview, Iterable[int]]) -> Tuple[int, ...]:
+def decode_nccl_id(
+    payload: Union[bytes, bytearray, memoryview, Iterable[int]]
+) -> Tuple[int, ...]:
     """Decode a 128-byte NCCL unique-ID payload into signed ints in [-128, 127].
 
     This is the representation CuPy < 14 expected for ``NcclCommunicator``'s
@@ -216,8 +214,14 @@ class NCCLCommunicatorAdapter:
         nccl_module: Any = None,
         communicator: Any = None,
     ):
-        if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or int(size) < 1:
-            raise ValueError(f"NCCL communicator size must be an int >= 1; got {size!r}")
+        if (
+            isinstance(size, bool)
+            or not isinstance(size, (int, np.integer))
+            or int(size) < 1
+        ):
+            raise ValueError(
+                f"NCCL communicator size must be an int >= 1; got {size!r}"
+            )
         if (
             isinstance(rank, bool)
             or not isinstance(rank, (int, np.integer))
@@ -507,12 +511,19 @@ class NCCLCommunicatorAdapter:
 
     def group_end(self) -> None:
         if not self._supports_group or self.comm is None:
-            raise RuntimeError("NCCL groupEnd is unavailable or the communicator is closed")
+            raise RuntimeError(
+                "NCCL groupEnd is unavailable or the communicator is closed"
+            )
         self.nccl.groupEnd()
 
     def abort(self) -> bool:
         """Best-effort communicator abort; returns True when an abort was issued."""
-        if self._closed or self.comm is None or not self._supports_abort or self._aborted:
+        if (
+            self._closed
+            or self.comm is None
+            or not self._supports_abort
+            or self._aborted
+        ):
             return False
         self.comm.abort()
         self._aborted = True

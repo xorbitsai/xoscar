@@ -31,8 +31,8 @@ void all_to_all(const std::shared_ptr<gloo::Context> &context,
     if (size % static_cast<size_t>(context->size) != 0) {
         throw std::invalid_argument(
             "all_to_all: size must be divisible by the group size; got size="
-            + std::to_string(size) + ", group size="
-            + std::to_string(context->size));
+            + std::to_string(size)
+            + ", group size=" + std::to_string(context->size));
     }
     if (size == 0) {
         return;

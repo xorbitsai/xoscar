@@ -47,17 +47,13 @@ import asyncio
 import contextlib
 import os
 import threading
-import time
 
 import numpy as np
 import pytest
 
 from ... import Actor, create_actor_pool, get_pool_config
 from ...context import get_context
-from ..common import (
-    RENDEZVOUS_MASTER_IP_ENV_KEY,
-    RENDEZVOUS_MASTER_PORT_ENV_KEY,
-)
+from ..common import RENDEZVOUS_MASTER_IP_ENV_KEY, RENDEZVOUS_MASTER_PORT_ENV_KEY
 
 pytestmark = pytest.mark.cuda
 
@@ -136,9 +132,7 @@ def _free_port():
 #: watchdog is process-level, so a blocked NCCL init inside a pool subprocess
 #: cannot keep the pytest job stuck (F15).  Override for slow hardware.
 _GPU_TEST_TIMEOUT_S = float(os.environ.get("XOSCAR_NCCL_GPU_TEST_TIMEOUT", "240"))
-_GPU_STARTUP_TIMEOUT_S = float(
-    os.environ.get("XOSCAR_NCCL_GPU_STARTUP_TIMEOUT", "90")
-)
+_GPU_STARTUP_TIMEOUT_S = float(os.environ.get("XOSCAR_NCCL_GPU_STARTUP_TIMEOUT", "90"))
 
 
 def _pool_pids(pool):
@@ -316,9 +310,7 @@ def _make_alloc_tracker(cp):
         def free_postprocess(self, **kw):
             mem_size = int(kw.get("mem_size", 0) or 0)
             tracker["free_count"] += 1
-            tracker["in_use_mem_bytes"] = max(
-                0, tracker["in_use_mem_bytes"] - mem_size
-            )
+            tracker["in_use_mem_bytes"] = max(0, tracker["in_use_mem_bytes"] - mem_size)
 
     tracker["_hook"] = _Hook()
     tracker["available"] = True
@@ -350,7 +342,7 @@ class NcclGpuWorker(Actor):
     async def init(self, port, timeout=240.0):
         os.environ[RENDEZVOUS_MASTER_IP_ENV_KEY] = "127.0.0.1"
         os.environ[RENDEZVOUS_MASTER_PORT_ENV_KEY] = str(port)
-        cp = self._activate_device()
+        self._activate_device()
         from ..core import init_process_group
 
         await init_process_group(
@@ -472,7 +464,9 @@ class NcclGpuWorker(Actor):
         if r == root:
             recv = cp.full((4,), -7, dtype=int32)
             await reduce(send, recv, root=root)
-            assert np.array_equal(cp.asnumpy(recv), np.full(4, sum_ranks, dtype=np.int32))
+            assert np.array_equal(
+                cp.asnumpy(recv), np.full(4, sum_ranks, dtype=np.int32)
+            )
         else:
             ignored = cp.full((1,), -5, dtype=int32)  # short buffer must stay untouched
             await reduce(send, ignored, root=root)
@@ -481,7 +475,9 @@ class NcclGpuWorker(Actor):
         if r == root:
             recv_none = cp.full((4,), -8, dtype=int32)
             await reduce(send, recv_none, root=root)
-            assert np.array_equal(cp.asnumpy(recv_none), np.full(4, sum_ranks, dtype=np.int32))
+            assert np.array_equal(
+                cp.asnumpy(recv_none), np.full(4, sum_ranks, dtype=np.int32)
+            )
         else:
             await reduce(send, None, root=root)  # None allowed on non-root
 
@@ -540,9 +536,7 @@ class NcclGpuWorker(Actor):
         expected = np.arange(4, dtype=np.int32) + 100 * r
         assert np.array_equal(cp.asnumpy(recv), expected), r
 
-        block_np = (
-            np.arange(P * 4, dtype=np.int32).reshape(P, 4) + 1000
-        )
+        block_np = np.arange(P * 4, dtype=np.int32).reshape(P, 4) + 1000
         if r == root:
             block = cp.asarray(block_np)
         else:
@@ -739,17 +733,23 @@ class NcclGpuWorker(Actor):
         recv = cp.zeros((6,), dtype=int32)
         await allreduce(send, recv, group_name=group_name)
         expected_sum = P * (P + 1) // 2
-        assert np.array_equal(cp.asnumpy(recv), np.full(6, expected_sum, dtype=np.int32)), (
+        assert np.array_equal(
+            cp.asnumpy(recv), np.full(6, expected_sum, dtype=np.int32)
+        ), (
             self._rank,
             grank,
             group_name,
         )
 
         # broadcast with group-local root (root=1 -> a different global rank)
-        bits = np.array([0x80000000, 0x7FC00001, 0x40490FDB, 0x00000000], dtype=np.uint32)
+        bits = np.array(
+            [0x80000000, 0x7FC00001, 0x40490FDB, 0x00000000], dtype=np.uint32
+        )
         src = cp.asarray(bits.view(np.float32))
         recv_b = cp.zeros((4,), dtype=cp.float32)
-        await broadcast(src if grank == root else None, recv_b, root=root, group_name=group_name)
+        await broadcast(
+            src if grank == root else None, recv_b, root=root, group_name=group_name
+        )
         assert np.array_equal(cp.asnumpy(recv_b).view(np.uint32), bits), (
             self._rank,
             grank,
@@ -789,9 +789,7 @@ class NcclGpuWorker(Actor):
         send_rs = cp.asarray(np.arange(2 * P, dtype=np.int32)) + 100 * grank
         recv_rs = cp.zeros((2,), dtype=int32)
         await reduce_scatter(send_rs, recv_rs, [2] * P, group_name=group_name)
-        total = sum(
-            np.arange(2 * P, dtype=np.int32) + 100 * src for src in range(P)
-        )
+        total = sum(np.arange(2 * P, dtype=np.int32) + 100 * src for src in range(P))
         assert np.array_equal(cp.asnumpy(recv_rs), total[2 * grank : 2 * grank + 2])
         cp.cuda.Device(self._device).synchronize()
         return {"rank": self._rank, "grank": grank, "group": group_name}

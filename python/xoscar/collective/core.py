@@ -98,7 +98,7 @@ from .common import (
     AllReduceAlgorithm,
     CollectiveReduceOp,
 )
-from .process_group import ProcessGroup, ProcessGroupGloo, ProcessGroupNCCL
+from .process_group import ProcessGroup
 from .session import CollectiveSession, resolve_master_address, resolve_timeout
 from .utils import (
     get_rank_address_via_env,
@@ -184,9 +184,7 @@ def _invalidate_rank_actor_ref_cache(address: Optional[str] = None) -> None:
 def _purge_stale_actor_ref_cache_locked(pid: int) -> None:
     """Drop entries that can never be valid again (other pid / closed loop)."""
     for key in [
-        k
-        for k, e in _actor_ref_cache.items()
-        if e.pid != pid or e.loop.is_closed()
+        k for k, e in _actor_ref_cache.items() if e.pid != pid or e.loop.is_closed()
     ]:
         _actor_ref_cache.pop(key, None)
 
@@ -397,9 +395,7 @@ def _resolve_device_id(backend: str, device_id: Any, *, op: str) -> Optional[int
         )
     device_id = int(device_id)
     if device_id < 0:
-        raise ValueError(
-            f"{op}: argument 'device_id' must be >= 0; got {device_id}"
-        )
+        raise ValueError(f"{op}: argument 'device_id' must be >= 0; got {device_id}")
     return device_id
 
 
@@ -421,6 +417,8 @@ def _check_nccl_available(op: str) -> None:
 
 
 class RankActor(Actor):
+    _device_id: Optional[int]
+
     def __init__(
         self,
         rank: int,
@@ -429,11 +427,13 @@ class RankActor(Actor):
         device_id: Optional[int] = None,
         pg_options: Optional[ProcessGroup.Options] = None,
         timeout: Optional[float] = None,
-    ):
+    ) -> None:
         _validate_rank_world(rank, world, op="RankActor")
         _validate_backend(backend, op="RankActor")
         if device_id is not None:
-            if isinstance(device_id, bool) or not isinstance(device_id, numbers.Integral):
+            if isinstance(device_id, bool) or not isinstance(
+                device_id, numbers.Integral
+            ):
                 raise TypeError(
                     f"RankActor: argument 'device_id' must be None or a non-negative "
                     f"int; got {type(device_id).__name__} ({device_id!r})"
@@ -444,7 +444,7 @@ class RankActor(Actor):
                 )
         _validate_timeout_options(timeout, pg_options, op="RankActor")
         self._rank = int(rank)
-        self._device_id = None if device_id is None else int(device_id)
+        self._device_id = None if device_id is None else int(device_id)  # type: ignore[arg-type,call-overload]
         self._world = int(world)
         self._backend = backend
         self.name_to_pg: Dict[str, Dict[str, "ProcessGroup"]] = defaultdict(dict)
@@ -538,6 +538,7 @@ class RankActor(Actor):
             # native store/full-mesh calls, so the actor event loop stays
             # responsive while waiting.
             session = await _to_thread(self._build_session)
+            assert session is not None
             session.track_env(RANK_ADDRESS_ENV_KEY, written, previous)
             default_pg = await _to_thread(
                 session.create_default_group, pg_options=self._pg_options
@@ -595,7 +596,9 @@ class RankActor(Actor):
             try:
                 session.restore_env()
             except Exception:  # pragma: no cover - best effort
-                logger.exception("failed to restore collective env vars on actor destroy")
+                logger.exception(
+                    "failed to restore collective env vars on actor destroy"
+                )
         else:
             self._finalize_full_teardown(session)
         if cancelled:
@@ -1027,7 +1030,10 @@ class RankActor(Actor):
         inplace: bool = False,
     ):
         stream = validate_stream(
-            stream, op="reduce_scatter", backend=self._backend, device_id=self._device_id
+            stream,
+            op="reduce_scatter",
+            backend=self._backend,
+            device_id=self._device_id,
         )
         inplace = validate_inplace(inplace, self._backend, op="reduce_scatter")
         pg = self._pg_for("reduce_scatter", pg_name)

@@ -136,7 +136,7 @@ class _WorkItem:
 
     def __init__(self, seq: int, fn: Callable[..., Any], args, kwargs, future, loop):
         self.seq = seq
-        self.fn = fn
+        self.fn: Optional[Callable[..., Any]] = fn
         self.args = args
         self.kwargs = kwargs
         self.future = future
@@ -384,6 +384,7 @@ class SerialExecutor:
                     item.started_at = time.perf_counter()
                     self._current = item
                     fn = item.fn
+                    assert fn is not None
                     args = item.args
                     kwargs = item.kwargs
                 result = None
@@ -416,14 +417,14 @@ class SerialExecutor:
                 # The loop only exits early on an internal error.  Fail any
                 # remaining work instead of leaving callers waiting forever.
                 if current is not None or queued:
-                    error = RuntimeError(
+                    orphan_error = RuntimeError(
                         f"SerialExecutor({self._name!r}): worker thread stopped unexpectedly"
                     )
                     pending_items = ([current] if current is not None else []) + queued
                     for pending_item in pending_items:
                         if pending_item.state in (WorkState.RUNNING, WorkState.QUEUED):
                             pending_item.state = WorkState.DONE
-                            pending_item.exception = error
+                            pending_item.exception = orphan_error
                             pending_item.result = None
                             pending_item.fn = None
                             pending_item.args = ()
@@ -435,7 +436,9 @@ class SerialExecutor:
             for orphan in orphaned:
                 self._post_completion(orphan)
 
-    def _finish_item(self, item: _WorkItem, result: Any, exc: Optional[BaseException]) -> None:
+    def _finish_item(
+        self, item: _WorkItem, result: Any, exc: Optional[BaseException]
+    ) -> None:
         """Record the outcome of a running item and update the counters."""
         with self._cond:
             item.finished_at = time.perf_counter()

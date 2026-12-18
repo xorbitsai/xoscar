@@ -49,10 +49,8 @@ from .session import (
     store_check,
     store_get_bytes,
     store_set_bytes,
-    store_wait,
 )
 from .utils import (
-    convert_data_to_np_array,
     is_noop,
     validate_allgather,
     validate_allgatherv,
@@ -125,9 +123,7 @@ def _check_group_context(
         )
     rank = int(rank)
     if not 0 <= rank < world_size:
-        raise ValueError(
-            f"{op}: rank must be in [0, {world_size}); got {rank}"
-        )
+        raise ValueError(f"{op}: rank must be in [0, {world_size}); got {rank}")
     if global_ranks is None:
         ranks = tuple(range(world_size))
     else:
@@ -205,7 +201,9 @@ class ProcessGroup(ABC):
             rank, world_size, global_ranks, op=type(self).__name__
         )
         if not _is_int(generation) or int(generation) < 0:
-            raise ValueError(f"{type(self).__name__}: generation must be an int >= 0; got {generation!r}")
+            raise ValueError(
+                f"{type(self).__name__}: generation must be an int >= 0; got {generation!r}"
+            )
         self._rank = rank
         self._world_size = world_size
         self._group_name = group_name
@@ -295,9 +293,7 @@ class ProcessGroup(ABC):
     def _check_open(self, op: str = "collective") -> None:
         if self._state == "open":
             return
-        if self._state == "draining" and getattr(
-            self._worker_local, "accepted", False
-        ):
+        if self._state == "draining" and getattr(self._worker_local, "accepted", False):
             # Already-accepted item draining from this group's ordered executor.
             return
         if self._state == "draining":
@@ -554,9 +550,7 @@ class ProcessGroupGloo(ProcessGroup):
             prefix = session.attempt_key(
                 "gloo", self._global_ranks, token, "rendezvous"
             )
-            prefix_store = xp.rendezvous.PrefixStore(
-                prefix, session.store
-            )
+            prefix_store = xp.rendezvous.PrefixStore(prefix, session.store)
             context = xp.rendezvous.Context(self._rank, self._world_size)
             # R04: the *operation* timeout of every rank must be the full group
             # timeout, not what remains after a skewed rendezvous.  Gloo's
@@ -577,7 +571,9 @@ class ProcessGroupGloo(ProcessGroup):
                 try:
                     set_timeout(datetime.timedelta(seconds=float(self._timeout)))
                 except Exception:  # pragma: no cover
-                    logger.debug("could not restore Gloo context timeout", exc_info=True)
+                    logger.debug(
+                        "could not restore Gloo context timeout", exc_info=True
+                    )
             self._context = context
         except BaseException:
             self._context = None
@@ -601,10 +597,7 @@ class ProcessGroupGloo(ProcessGroup):
     # -- T11: ordered off-loop executor ------------------------------------
     def _new_executor(self) -> SerialExecutor:
         return SerialExecutor(
-            name=(
-                f"gloo-{self._group_name or 'default'}-"
-                f"{id(self) & 0xFFFF:04x}"
-            )
+            name=(f"gloo-{self._group_name or 'default'}-" f"{id(self) & 0xFFFF:04x}")
         )
 
     def _get_executor(self) -> SerialExecutor:
@@ -665,9 +658,7 @@ class ProcessGroupGloo(ProcessGroup):
             if executor is None:
                 executor = self._new_executor()
                 self._executor = executor
-            return executor.submit(
-                self._accepted_callable(fn), *args, **kwargs
-            )
+            return executor.submit(self._accepted_callable(fn), *args, **kwargs)
 
     async def run_async(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         """Coroutine form of :meth:`submit` (``await run_async(pg.op, ...)``)."""
@@ -735,7 +726,7 @@ class ProcessGroupGloo(ProcessGroup):
                 if deadline is not None:
                     exec_timeout = max(0.0, deadline - time.monotonic())
                 stopped = executor.close(exec_timeout)
-            except BaseException as e:  # noqa: BLE001 - keep closing the rest
+            except BaseException:  # noqa: BLE001 - keep closing the rest
                 logger.exception("failed to close Gloo executor cleanly")
                 # Do not release native resources while the drain state is
                 # unknown; keep the group retryable and report the error.
@@ -791,17 +782,17 @@ class ProcessGroupGloo(ProcessGroup):
             session = self._session
             if self._own_session and session is not None:
                 try:
-                    remaining = None
+                    wait_remaining: Optional[float] = None
                     if deadline is not None:
                         # The standalone session owns no registered groups
                         # here; clamp an exhausted deadline to the supported
                         # 1 ms granularity so closing it cannot fail with
                         # ValueError or be orphaned by clearing _session early
                         # (self-review B1).
-                        remaining = max(
+                        wait_remaining = max(
                             MIN_TIMEOUT_SECONDS, deadline - time.monotonic()
                         )
-                    session.close(remaining)
+                    session.close(wait_remaining)
                 except BaseException as e:  # noqa: BLE001
                     errors.append(e)
                     logger.exception("failed to close standalone Gloo session")
@@ -1016,7 +1007,9 @@ class ProcessGroupGloo(ProcessGroup):
             )
         rs_kwargs: Dict[str, Any] = {}
         workspace = (
-            self._get_workspace() if _XP_REDUCE_SCATTER_WORKSPACE and not inplace else None
+            self._get_workspace()
+            if _XP_REDUCE_SCATTER_WORKSPACE and not inplace
+            else None
         )
         if workspace is not None:
             rs_kwargs["workspace"] = workspace
@@ -1211,15 +1204,15 @@ class ProcessGroupNCCL(ProcessGroup):
         self._cupy_module = cupy_module
         self._adapter_factory = adapter_factory
         self._alltoall_mode = self._resolve_alltoall_mode(alltoall_mode)
-        self._adapter = None
-        self._cupy = None
+        self._adapter: Any = None
+        self._cupy: Any = None
         # F03/F04: per-stream completion events instead of retaining every
         # stream object until close.  Entries are pruned as soon as their
         # recorded event reports completion; a finite-timeout close polls
         # ``Event.done`` (CuPy 14) and never falls back to an unbounded
         # ``stream.synchronize()``.
         self._pending_streams: Dict[Tuple[Any, Any], Tuple[Any, Any]] = {}
-        self._untracked_streams: Dict[int, Any] = {}
+        self._untracked_streams: Dict[Tuple[Any, Any], Any] = {}
         # R10: per-host-thread unique token (threading.get_ident() can be
         # reused after a thread exits while its PTDS completion event is still
         # pending).  The token object is held as part of the pending key until
@@ -1394,9 +1387,7 @@ class ProcessGroupNCCL(ProcessGroup):
                     f"{op}: nccl.get_unique_id() returned an invalid unique ID "
                     f"({type(uid).__name__}, {e})"
                 ) from e
-            id_key = session.attempt_key(
-                "nccl", self._global_ranks, token, "nccl_id"
-            )
+            id_key = session.attempt_key("nccl", self._global_ranks, token, "nccl_id")
             try:
                 store_set_bytes(
                     store,
@@ -1424,9 +1415,7 @@ class ProcessGroupNCCL(ProcessGroup):
             written; run_attempt then atomically aborts the attempt, so the
             coordinator can never commit with only some members prepared.
             """
-            id_key = session.attempt_key(
-                "nccl", self._global_ranks, token, "nccl_id"
-            )
+            id_key = session.attempt_key("nccl", self._global_ranks, token, "nccl_id")
             decision_key = session.attempt_key(
                 "nccl", self._global_ranks, token, "decision"
             )
@@ -1604,7 +1593,7 @@ class ProcessGroupNCCL(ProcessGroup):
             if end_exc is not None:
                 reason += f"; groupEnd also failed: {end_exc!r}"
                 try:
-                    body_exc.add_note(
+                    body_exc.add_note(  # type: ignore[attr-defined]
                         f"{op}: NCCL groupEnd also failed after an enqueue error: "
                         f"{type(end_exc).__name__}: {end_exc}"
                     )
@@ -1768,6 +1757,7 @@ class ProcessGroupNCCL(ProcessGroup):
                     entry = (stream, event)
                     self._pending_streams[stream_key] = entry
             if failure is None:
+                assert entry is not None
                 event = entry[1]
                 try:
                     event.record(stream)
@@ -2149,9 +2139,7 @@ class ProcessGroupNCCL(ProcessGroup):
                                 recv.ptr, src, chunk_bytes, stream_obj, "scatter"
                             )
                     else:
-                        self._adapter.send(
-                            src, recv.size, recv.dtype, peer, stream_ptr
-                        )
+                        self._adapter.send(src, recv.size, recv.dtype, peer, stream_ptr)
             else:
                 self._adapter.recv(recv.ptr, recv.size, recv.dtype, root, stream_ptr)
         self._track_enqueue(stream_obj, "scatter")
@@ -2235,9 +2223,7 @@ class ProcessGroupNCCL(ProcessGroup):
                     "alltoall: native NCCL alltoall is not exposed by this "
                     "CuPy/NCCL binding; use mode='grouped' or 'auto'"
                 )
-            self._adapter.all_to_all(
-                send.ptr, recv.ptr, chunk, send.dtype, stream_ptr
-            )
+            self._adapter.all_to_all(send.ptr, recv.ptr, chunk, send.dtype, stream_ptr)
             self._track_enqueue(stream_obj, "alltoall")
             return
 

@@ -83,7 +83,8 @@ public:
     // expiry never touches the connection owned by another thread; a send
     // deadline expiry or transport error drops the (possibly mid-frame)
     // connection and throws a non-timeout std::runtime_error.
-    void setTCP(const std::string &key, const std::vector<uint8_t> &value,
+    void setTCP(const std::string &key,
+                const std::vector<uint8_t> &value,
                 const std::chrono::milliseconds &timeout);
 
     std::vector<uint8_t> compareSet(const std::string &key,
@@ -185,7 +186,8 @@ public:
     void set(const std::string &key, const std::vector<char> &data) override;
 
     // Legacy list-of-char write with an optional per-call total deadline.
-    void set(const std::string &key, const std::vector<char> &data,
+    void set(const std::string &key,
+             const std::vector<char> &data,
              const std::chrono::milliseconds &timeout);
 
     std::vector<char> get(const std::string &key) override;
@@ -208,7 +210,8 @@ private:
     std::unique_lock<std::timed_mutex> lockBefore(Clock::time_point deadline,
                                                   bool hasDeadline);
 
-    int64_t incrementValueBy(const std::string &key, int64_t delta,
+    int64_t incrementValueBy(const std::string &key,
+                             int64_t delta,
                              Clock::time_point deadline,
                              std::chrono::milliseconds budgetMs);
 
@@ -226,8 +229,10 @@ private:
     // "TCPStore GET deadline exceeded after <N> ms; the connection was reset
     // and must not be reused"). The caller MUST hold activeOpLock_.
     template <typename Fn>
-    auto runBoundedRpc(const char *rpc, Clock::time_point deadline,
-                       bool hasDeadline, std::chrono::milliseconds budgetMs,
+    auto runBoundedRpc(const char *rpc,
+                       Clock::time_point deadline,
+                       bool hasDeadline,
+                       std::chrono::milliseconds budgetMs,
                        Fn &&readResponse) -> decltype(readResponse());
 
     // Sends GET and reads the complete vector response before `deadline`
@@ -276,9 +281,12 @@ private:
     // same-store writers can interleave. It is never released while a CHECK
     // frame is in flight. On return the lock is held; if re-acquisition
     // expires, another thread owns the connection and it is not touched.
-    void doWait(std::vector<std::string> keys, Clock::time_point deadline,
-                bool hasDeadline, std::chrono::milliseconds budgetMs,
-                bool waitStyle, const char *rpc,
+    void doWait(std::vector<std::string> keys,
+                Clock::time_point deadline,
+                bool hasDeadline,
+                std::chrono::milliseconds budgetMs,
+                bool waitStyle,
+                const char *rpc,
                 std::unique_lock<std::timed_mutex> &lock);
 
     detail::SocketAddress addr_;

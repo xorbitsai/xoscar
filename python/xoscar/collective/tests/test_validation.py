@@ -24,7 +24,6 @@ import asyncio
 import numpy as np
 import pytest
 
-from .. import core as core_module
 from .. import process_group as pg_module
 from ..common import (
     AllReduceAlgorithm,
@@ -40,11 +39,11 @@ from ..utils import (
     is_noop,
     normalize_group_name,
     resolve_buffer,
+    validate_algorithm,
     validate_allgather,
     validate_allgatherv,
     validate_allreduce,
     validate_alltoall,
-    validate_algorithm,
     validate_broadcast,
     validate_counts,
     validate_gather,
@@ -195,9 +194,13 @@ def test_raw_buffers_are_uint8():
     assert send_buf.dtype == np.dtype(np.uint8) and send_buf.size == a.itemsize * 4
 
     # Invalid objects are rejected with an actionable TypeError.
-    _raises(TypeError, lambda: validate_allreduce([1, 2, 3, 4], bytearray(8)), "send_data")
+    _raises(
+        TypeError, lambda: validate_allreduce([1, 2, 3, 4], bytearray(8)), "send_data"
+    )
     _raises(TypeError, lambda: validate_allreduce("abcd", bytearray(4)), "send_data")
-    _raises(TypeError, lambda: validate_allreduce(None, bytearray(8)), "None", "send_data")
+    _raises(
+        TypeError, lambda: validate_allreduce(None, bytearray(8)), "None", "send_data"
+    )
 
 
 @pytest.mark.parametrize(
@@ -223,8 +226,20 @@ def test_unsupported_dtypes_rejected(dtype):
 
 def test_unsupported_structured_and_bfloat16_like_dtypes():
     structured = np.zeros(4, dtype=[("a", np.int32), ("b", np.int32)])
-    _raises(TypeError, lambda: resolve_buffer(structured, op="allreduce", name="send_data", backend="gloo"), "unsupported dtype")
-    _raises(TypeError, lambda: validate_reduce_op(CollectiveReduceOp.SUM, structured.dtype, "gloo", op="allreduce"), "unsupported dtype")
+    _raises(
+        TypeError,
+        lambda: resolve_buffer(
+            structured, op="allreduce", name="send_data", backend="gloo"
+        ),
+        "unsupported dtype",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_reduce_op(
+            CollectiveReduceOp.SUM, structured.dtype, "gloo", op="allreduce"
+        ),
+        "unsupported dtype",
+    )
     # bfloat16 via a custom dtype if NumPy supports it (ml_dtypes may not be installed)
     try:
         import ml_dtypes
@@ -240,9 +255,21 @@ def test_non_native_byte_order_rejected():
     native = np.arange(4, dtype=np.int32)
     swapped = native.astype(native.dtype.newbyteorder(">"))
     assert not swapped.dtype.isnative
-    _raises(TypeError, lambda: validate_allreduce(swapped, np.empty(4, dtype=np.int32)), "non-native byte order")
-    _raises(TypeError, lambda: validate_allreduce(native, swapped), "non-native byte order")
-    _raises(TypeError, lambda: resolve_buffer(swapped, op="allreduce", name="send_data", backend="gloo"), "non-native byte order")
+    _raises(
+        TypeError,
+        lambda: validate_allreduce(swapped, np.empty(4, dtype=np.int32)),
+        "non-native byte order",
+    )
+    _raises(
+        TypeError, lambda: validate_allreduce(native, swapped), "non-native byte order"
+    )
+    _raises(
+        TypeError,
+        lambda: resolve_buffer(
+            swapped, op="allreduce", name="send_data", backend="gloo"
+        ),
+        "non-native byte order",
+    )
 
 
 def test_strided_and_non_contiguous_layouts_rejected():
@@ -256,8 +283,18 @@ def test_strided_and_non_contiguous_layouts_rejected():
         np.zeros((4, 4), dtype=np.int32, order="F"),  # Fortran order
     ]
     for view in bad_views:
-        _raises(ValueError, lambda v=view: validate_allreduce(v, out), "C-contiguous", "allreduce")
-        _raises(ValueError, lambda v=view: validate_allreduce(out, v), "C-contiguous", "recv_data")
+        _raises(
+            ValueError,
+            lambda v=view: validate_allreduce(v, out),
+            "C-contiguous",
+            "allreduce",
+        )
+        _raises(
+            ValueError,
+            lambda v=view: validate_allreduce(out, v),
+            "C-contiguous",
+            "recv_data",
+        )
     # Zero-copy pointer remains the caller's pointer for the normal path.
     send = base.reshape(4, 4)
     recv = np.zeros((4, 4), dtype=np.int32)
@@ -304,12 +341,26 @@ def test_overflow_and_pointer_range_checked():
         "send_data",
     )
     bad_ptr = FakeDeviceArray(big, ptr=2**63)
-    _raises(ValueError, lambda: validate_allreduce(bad_ptr, fake_device(big), backend="nccl"), "pointer", "send_data")
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(bad_ptr, fake_device(big), backend="nccl"),
+        "pointer",
+        "send_data",
+    )
 
 
 def test_resolve_buffer_allow_none_and_device_mismatch():
-    assert resolve_buffer(None, op="broadcast", name="send_data", backend="gloo", allow_none=True) is None
-    _raises(TypeError, lambda: resolve_buffer(None, op="broadcast", name="send_data", backend="gloo"), "None")
+    assert (
+        resolve_buffer(
+            None, op="broadcast", name="send_data", backend="gloo", allow_none=True
+        )
+        is None
+    )
+    _raises(
+        TypeError,
+        lambda: resolve_buffer(None, op="broadcast", name="send_data", backend="gloo"),
+        "None",
+    )
     dev = fake_device(np.arange(4, dtype=np.int32), device_id=1)
     _raises(
         ValueError,
@@ -319,8 +370,16 @@ def test_resolve_buffer_allow_none_and_device_mismatch():
     )
     send_buf, recv_buf, *_ = validate_allreduce(dev, dev, backend="nccl", device_id=1)
     assert send_buf.is_device and send_buf.ptr == dev.data.ptr
-    _raises(ValueError, lambda: validate_allreduce(dev, dev, backend="nccl", device_id=-1), "device_id")
-    _raises(TypeError, lambda: validate_allreduce(dev, dev, backend="nccl", device_id="0"), "device_id")
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(dev, dev, backend="nccl", device_id=-1),
+        "device_id",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_allreduce(dev, dev, backend="nccl", device_id="0"),
+        "device_id",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -331,14 +390,34 @@ def test_resolve_buffer_allow_none_and_device_mismatch():
 def test_reduce_rules_and_nonroot_ignored_args():
     send = np.arange(4, dtype=np.int32)
     recv = np.zeros(4, dtype=np.int32)
-    send_buf, recv_buf, reduce_op, root = validate_reduce(send, recv, root=0, world_size=2)
+    send_buf, recv_buf, reduce_op, root = validate_reduce(
+        send, recv, root=0, world_size=2
+    )
     assert root == 0 and recv_buf is not None and reduce_op is CollectiveReduceOp.SUM
-    _raises(ValueError, lambda: validate_reduce(send, np.zeros(3, dtype=np.int32), root=0, world_size=2), "wrong size", "recv_data")
-    _raises(TypeError, lambda: validate_reduce(send, np.zeros(4, dtype=np.float32), root=0, world_size=2), "same dtype")
+    _raises(
+        ValueError,
+        lambda: validate_reduce(
+            send, np.zeros(3, dtype=np.int32), root=0, world_size=2
+        ),
+        "wrong size",
+        "recv_data",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_reduce(
+            send, np.zeros(4, dtype=np.float32), root=0, world_size=2
+        ),
+        "same dtype",
+    )
     # Non-root recv is ignored completely: None, read-only, short, wrong dtype.
     readonly = np.zeros(2, dtype=np.float32)
     readonly.flags.writeable = False
-    for ignored in (None, readonly, np.zeros(1, dtype=np.int32), np.zeros(4, dtype=np.float32)):
+    for ignored in (
+        None,
+        readonly,
+        np.zeros(1, dtype=np.int32),
+        np.zeros(4, dtype=np.float32),
+    ):
         sb, rb, rop, r = validate_reduce(send, ignored, root=1, rank=0, world_size=2)
         assert rb is None and r == 1 and rop is CollectiveReduceOp.SUM
     # Root recv exact alias allowed; partial overlap rejected.
@@ -354,12 +433,30 @@ def test_reduce_rules_and_nonroot_ignored_args():
 
 def test_allreduce_rules():
     send = np.arange(4, dtype=np.int32)
-    recv = np.zeros(4, dtype=np.int32)
-    _raises(ValueError, lambda: validate_allreduce(send, np.zeros(2, dtype=np.int32)), "wrong size", "recv_data")
-    _raises(TypeError, lambda: validate_allreduce(send, np.zeros(4, dtype=np.int64)), "same dtype")
-    _raises(ValueError, lambda: validate_allreduce(send, np.zeros(4, dtype=np.int32)[::2]), "C-contiguous", "recv_data")
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(send, np.zeros(2, dtype=np.int32)),
+        "wrong size",
+        "recv_data",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_allreduce(send, np.zeros(4, dtype=np.int64)),
+        "same dtype",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(send, np.zeros(4, dtype=np.int32)[::2]),
+        "C-contiguous",
+        "recv_data",
+    )
     base = np.arange(8, dtype=np.int32)
-    _raises(ValueError, lambda: validate_allreduce(base[:4], base[2:6]), "overlap", "partially")
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(base[:4], base[2:6]),
+        "overlap",
+        "partially",
+    )
     # exact alias allowed (in-place)
     sb, rb, _, _ = validate_allreduce(base[:4], base[:4])
     assert sb.ptr == rb.ptr
@@ -370,17 +467,41 @@ def test_gather_rules_and_nonroot_ignored_args():
     recv = np.zeros(6, dtype=np.int32)  # world_size=3
     sb, rb, root = validate_gather(send, recv, root=2, rank=2, world_size=3)
     assert root == 2 and rb is not None and rb.size == 6
-    _raises(ValueError, lambda: validate_gather(send, np.zeros(5, dtype=np.int32), root=0, rank=0, world_size=3), "wrong size", "recv_data", "world_size * send_data.size")
-    _raises(TypeError, lambda: validate_gather(send, np.zeros(6, dtype=np.float32), root=0, rank=0, world_size=3), "same dtype")
+    _raises(
+        ValueError,
+        lambda: validate_gather(
+            send, np.zeros(5, dtype=np.int32), root=0, rank=0, world_size=3
+        ),
+        "wrong size",
+        "recv_data",
+        "world_size * send_data.size",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_gather(
+            send, np.zeros(6, dtype=np.float32), root=0, rank=0, world_size=3
+        ),
+        "same dtype",
+    )
     # non-root ignores recv entirely
     sb, rb, root = validate_gather(send, None, root=2, rank=0, world_size=3)
     assert rb is None and root == 2
-    sb, rb, root = validate_gather(send, np.zeros(1, dtype=np.float32), root=2, rank=1, world_size=3)
+    sb, rb, root = validate_gather(
+        send, np.zeros(1, dtype=np.float32), root=2, rank=1, world_size=3
+    )
     assert rb is None
     # no aliasing allowed for gather, even exact / partial
     base = np.arange(12, dtype=np.int32)
-    _raises(ValueError, lambda: validate_gather(base[:2], base[:6], root=0, rank=0, world_size=3), "overlap")
-    _raises(ValueError, lambda: validate_gather(base[:2], base[1:7], root=0, rank=0, world_size=3), "overlap")
+    _raises(
+        ValueError,
+        lambda: validate_gather(base[:2], base[:6], root=0, rank=0, world_size=3),
+        "overlap",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_gather(base[:2], base[1:7], root=0, rank=0, world_size=3),
+        "overlap",
+    )
 
 
 def test_allgather_and_alltoall_rules():
@@ -388,19 +509,53 @@ def test_allgather_and_alltoall_rules():
     recv = np.zeros(9, dtype=np.int32)
     sb, rb = validate_allgather(send, recv, world_size=3)
     assert rb.size == 9
-    _raises(ValueError, lambda: validate_allgather(send, np.zeros(8, dtype=np.int32), world_size=3), "world_size * send_data.size", "recv_data")
-    _raises(TypeError, lambda: validate_allgather(send, np.zeros(9, dtype=np.float32), world_size=3), "same dtype")
+    _raises(
+        ValueError,
+        lambda: validate_allgather(send, np.zeros(8, dtype=np.int32), world_size=3),
+        "world_size * send_data.size",
+        "recv_data",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_allgather(send, np.zeros(9, dtype=np.float32), world_size=3),
+        "same dtype",
+    )
     base = np.arange(20, dtype=np.int32)
-    _raises(ValueError, lambda: validate_allgather(base[:3], base[1:10], world_size=3), "overlap")
+    _raises(
+        ValueError,
+        lambda: validate_allgather(base[:3], base[1:10], world_size=3),
+        "overlap",
+    )
 
     send6 = np.arange(6, dtype=np.int32)
     recv6 = np.zeros(6, dtype=np.int32)
     sb, rb = validate_alltoall(send6, recv6, world_size=3)
     assert sb.size == rb.size == 6
-    _raises(ValueError, lambda: validate_alltoall(np.arange(5, dtype=np.int32), np.zeros(5, dtype=np.int32), world_size=3), "divisible", "send_data", "world_size")
-    _raises(ValueError, lambda: validate_alltoall(send6, np.zeros(3, dtype=np.int32), world_size=3), "wrong size", "recv_data")
-    _raises(TypeError, lambda: validate_alltoall(send6, np.zeros(6, dtype=np.float64), world_size=3), "same dtype")
-    _raises(ValueError, lambda: validate_alltoall(send6, send6, world_size=3), "must not alias")
+    _raises(
+        ValueError,
+        lambda: validate_alltoall(
+            np.arange(5, dtype=np.int32), np.zeros(5, dtype=np.int32), world_size=3
+        ),
+        "divisible",
+        "send_data",
+        "world_size",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_alltoall(send6, np.zeros(3, dtype=np.int32), world_size=3),
+        "wrong size",
+        "recv_data",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_alltoall(send6, np.zeros(6, dtype=np.float64), world_size=3),
+        "same dtype",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_alltoall(send6, send6, world_size=3),
+        "must not alias",
+    )
 
 
 def test_broadcast_rules():
@@ -408,8 +563,21 @@ def test_broadcast_rules():
     recv = np.zeros(4, dtype=np.int32)
     sb, rb, root = validate_broadcast(send, recv, root=0, rank=0, world_size=2)
     assert sb is not None and root == 0
-    _raises(ValueError, lambda: validate_broadcast(np.arange(3, dtype=np.int32), recv, root=0, rank=0, world_size=2), "wrong size", "send_data")
-    _raises(TypeError, lambda: validate_broadcast(np.zeros(4, dtype=np.float32), recv, root=0, rank=0, world_size=2), "same dtype")
+    _raises(
+        ValueError,
+        lambda: validate_broadcast(
+            np.arange(3, dtype=np.int32), recv, root=0, rank=0, world_size=2
+        ),
+        "wrong size",
+        "send_data",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_broadcast(
+            np.zeros(4, dtype=np.float32), recv, root=0, rank=0, world_size=2
+        ),
+        "same dtype",
+    )
     # root send None -> use recv as source
     sb, rb, root = validate_broadcast(None, recv, root=0, rank=0, world_size=2)
     assert sb is None and rb.array is recv and rb.ptr == recv.ctypes.data and root == 0
@@ -417,7 +585,11 @@ def test_broadcast_rules():
     sb, rb, _ = validate_broadcast(recv, recv, root=0, rank=0, world_size=2)
     assert sb.ptr == rb.ptr == recv.ctypes.data
     base = np.arange(8, dtype=np.int32)
-    _raises(ValueError, lambda: validate_broadcast(base[0:4], base[2:6], root=0, rank=0, world_size=2), "overlap")
+    _raises(
+        ValueError,
+        lambda: validate_broadcast(base[0:4], base[2:6], root=0, rank=0, world_size=2),
+        "overlap",
+    )
     # non-root ignores send_data entirely, even invalid objects
     for ignored in (None, object(), np.arange(3, dtype=np.float32), "junk"):
         sb, rb, root = validate_broadcast(ignored, recv, root=1, rank=0, world_size=2)
@@ -425,7 +597,11 @@ def test_broadcast_rules():
     # non-root still validates writable recv
     ro = np.zeros(4, dtype=np.int32)
     ro.flags.writeable = False
-    _raises(ValueError, lambda: validate_broadcast(None, ro, root=1, rank=0, world_size=2), "writable")
+    _raises(
+        ValueError,
+        lambda: validate_broadcast(None, ro, root=1, rank=0, world_size=2),
+        "writable",
+    )
 
 
 def test_scatter_list_rules_and_ignored_nonroot():
@@ -438,17 +614,70 @@ def test_scatter_list_rules_and_ignored_nonroot():
     # tuple accepted
     plan, _, _ = validate_scatter(tuple(slices), recv, root=1, rank=1, world_size=3)
     assert len(plan) == 3
-    _raises(ValueError, lambda: validate_scatter(slices[:2], recv, root=0, rank=0, world_size=3), "exactly world_size = 3", "send_data")
-    _raises(ValueError, lambda: validate_scatter([slices[0], slices[1], np.zeros(2, dtype=np.int32)], recv, root=0, rank=0, world_size=3), "send_data[2]", "wrong size")
-    _raises(TypeError, lambda: validate_scatter([slices[0], slices[1], np.zeros(3, dtype=np.float32)], recv, root=0, rank=0, world_size=3), "same dtype", "send_data[2]")
-    _raises(TypeError, lambda: validate_scatter(slices[:2] + [None], recv, root=0, rank=0, world_size=3), "send_data[2]", "None")
+    _raises(
+        ValueError,
+        lambda: validate_scatter(slices[:2], recv, root=0, rank=0, world_size=3),
+        "exactly world_size = 3",
+        "send_data",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_scatter(
+            [slices[0], slices[1], np.zeros(2, dtype=np.int32)],
+            recv,
+            root=0,
+            rank=0,
+            world_size=3,
+        ),
+        "send_data[2]",
+        "wrong size",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_scatter(
+            [slices[0], slices[1], np.zeros(3, dtype=np.float32)],
+            recv,
+            root=0,
+            rank=0,
+            world_size=3,
+        ),
+        "same dtype",
+        "send_data[2]",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_scatter(
+            slices[:2] + [None], recv, root=0, rank=0, world_size=3
+        ),
+        "send_data[2]",
+        "None",
+    )
     # Root rejects non-list non-block values and Gloo rejects a bare block.
-    _raises(TypeError, lambda: validate_scatter(None, recv, root=0, rank=0, world_size=3), "send_data", "root rank 0", "None")
+    _raises(
+        TypeError,
+        lambda: validate_scatter(None, recv, root=0, rank=0, world_size=3),
+        "send_data",
+        "root rank 0",
+        "None",
+    )
     block = np.arange(9, dtype=np.int32).reshape(3, 3)
-    _raises(TypeError, lambda: validate_scatter(block, recv, root=0, rank=0, world_size=3), "gloo", "list or tuple", "nccl")
+    _raises(
+        TypeError,
+        lambda: validate_scatter(block, recv, root=0, rank=0, world_size=3),
+        "gloo",
+        "list or tuple",
+        "nccl",
+    )
     # Root send slices overlapping recv are rejected.
     base = np.arange(9, dtype=np.int32)
-    _raises(ValueError, lambda: validate_scatter([base[:3], base[3:6], base[6:9]], base[:3], root=0, rank=0, world_size=3), "must not alias", "send_data[0]")
+    _raises(
+        ValueError,
+        lambda: validate_scatter(
+            [base[:3], base[3:6], base[6:9]], base[:3], root=0, rank=0, world_size=3
+        ),
+        "must not alias",
+        "send_data[0]",
+    )
     # Non-root ignores send_data entirely (None, [], legacy placeholder list, junk).
     for ignored in (None, [], [object(), object(), object()], "junk", block):
         plan, rb, root = validate_scatter(ignored, recv, root=1, rank=0, world_size=3)
@@ -456,9 +685,24 @@ def test_scatter_list_rules_and_ignored_nonroot():
     # Non-root validates recv.
     ro = np.zeros(3, dtype=np.int32)
     ro.flags.writeable = False
-    _raises(ValueError, lambda: validate_scatter(None, ro, root=1, rank=0, world_size=3), "writable", "recv_data")
+    _raises(
+        ValueError,
+        lambda: validate_scatter(None, ro, root=1, rank=0, world_size=3),
+        "writable",
+        "recv_data",
+    )
     # Transposed / strided slices are rejected like any other buffer.
-    _raises(ValueError, lambda: validate_scatter([np.zeros((3, 2), dtype=np.int32).T] * 3, np.zeros(2, dtype=np.int32), root=0, rank=0, world_size=3), "C-contiguous")
+    _raises(
+        ValueError,
+        lambda: validate_scatter(
+            [np.zeros((3, 2), dtype=np.int32).T] * 3,
+            np.zeros(2, dtype=np.int32),
+            root=0,
+            rank=0,
+            world_size=3,
+        ),
+        "C-contiguous",
+    )
 
 
 def test_zero_length_policy():
@@ -471,7 +715,12 @@ def test_zero_length_policy():
     sb, rb, rop, root = validate_reduce(z32, None, root=1, rank=0, world_size=2)
     assert is_noop(sb, rb) and root == 1
 
-    sb, rb, _, _, = validate_allreduce(z32, z32b)
+    (
+        sb,
+        rb,
+        _,
+        _,
+    ) = validate_allreduce(z32, z32b)
     assert is_noop(sb, rb)
     sb, rb, root = validate_gather(z32, z32b, root=0, world_size=2)
     assert is_noop(sb, rb)
@@ -490,17 +739,31 @@ def test_zero_length_policy():
 
     # allgatherv: local count 0 but total > 0 -> still a native call (not noop).
     sb, rb, counts = validate_allgatherv(
-        np.empty(0, dtype=np.int32), np.zeros(3, dtype=np.int32), [0, 1, 2], rank=0, world_size=3
+        np.empty(0, dtype=np.int32),
+        np.zeros(3, dtype=np.int32),
+        [0, 1, 2],
+        rank=0,
+        world_size=3,
     )
     assert counts == (0, 1, 2) and not is_noop(sb, rb)
     # reduce_scatter: some zero counts but non-empty send -> not noop.
     sb, rb, counts, _ = validate_reduce_scatter(
-        np.arange(2, dtype=np.int32), np.empty(0, dtype=np.int32), [0, 2, 0], rank=0, world_size=3
+        np.arange(2, dtype=np.int32),
+        np.empty(0, dtype=np.int32),
+        [0, 2, 0],
+        rank=0,
+        world_size=3,
     )
     assert counts == (0, 2, 0) and not is_noop(sb, rb)
     _raises(
         ValueError,
-        lambda: validate_reduce_scatter(np.arange(2, dtype=np.int32), np.empty(0, dtype=np.int32), [0, 2, 0], rank=1, world_size=3),
+        lambda: validate_reduce_scatter(
+            np.arange(2, dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            [0, 2, 0],
+            rank=1,
+            world_size=3,
+        ),
         "recv_data",
         "counts[1]",
     )
@@ -519,16 +782,35 @@ def test_zero_length_policy():
 def test_root_validation(op_name):
     funcs = {
         "reduce": lambda root, **kw: validate_reduce(
-            np.arange(2, dtype=np.int32), np.zeros(2, dtype=np.int32), root=root, world_size=3, **kw
+            np.arange(2, dtype=np.int32),
+            np.zeros(2, dtype=np.int32),
+            root=root,
+            world_size=3,
+            **kw,
         ),
         "gather": lambda root, **kw: validate_gather(
-            np.arange(2, dtype=np.int32), np.zeros(6, dtype=np.int32), root=root, rank=0, world_size=3, **kw
+            np.arange(2, dtype=np.int32),
+            np.zeros(6, dtype=np.int32),
+            root=root,
+            rank=0,
+            world_size=3,
+            **kw,
         ),
         "scatter": lambda root, **kw: validate_scatter(
-            [np.arange(2, dtype=np.int32)] * 3, np.zeros(2, dtype=np.int32), root=root, rank=0, world_size=3, **kw
+            [np.arange(2, dtype=np.int32)] * 3,
+            np.zeros(2, dtype=np.int32),
+            root=root,
+            rank=0,
+            world_size=3,
+            **kw,
         ),
         "broadcast": lambda root, **kw: validate_broadcast(
-            np.arange(2, dtype=np.int32), np.zeros(2, dtype=np.int32), root=root, rank=0, world_size=3, **kw
+            np.arange(2, dtype=np.int32),
+            np.zeros(2, dtype=np.int32),
+            root=root,
+            rank=0,
+            world_size=3,
+            **kw,
         ),
     }
     func = funcs[op_name]
@@ -543,7 +825,13 @@ def test_root_validation(op_name):
     if op_name == "gather":
         _raises(
             ValueError,
-            lambda: validate_gather(np.arange(2, dtype=np.int32), np.zeros(4, dtype=np.int32), root=2, rank=0, world_size=2),
+            lambda: validate_gather(
+                np.arange(2, dtype=np.int32),
+                np.zeros(4, dtype=np.int32),
+                root=2,
+                rank=0,
+                world_size=2,
+            ),
             "root",
             "[0, 2)",
         )
@@ -553,7 +841,9 @@ def test_validate_root_direct():
     assert validate_root(np.int64(1), 2, op="reduce") == 1
     assert validate_root(0, 1, op="reduce") == 0
     _raises(ValueError, lambda: validate_root(2, 2, op="reduce"), "root", "[0, 2)")
-    _raises(TypeError, lambda: validate_root(np.bool_(True), 2, op="reduce"), "root", "bool")
+    _raises(
+        TypeError, lambda: validate_root(np.bool_(True), 2, op="reduce"), "root", "bool"
+    )
     _raises(TypeError, lambda: validate_root(None, 2, op="reduce"), "root", "None")
 
 
@@ -561,18 +851,33 @@ def test_validate_algorithm_matrix():
     for member in AllReduceAlgorithm:
         assert validate_algorithm(member, "gloo", op="allreduce") is member
         assert validate_algorithm(int(member), "gloo", op="allreduce") is member
-    assert validate_algorithm(AllReduceAlgorithm.UNSPECIFIED, "nccl") is AllReduceAlgorithm.UNSPECIFIED
-    assert validate_algorithm(AllReduceAlgorithm.RING, "nccl") is AllReduceAlgorithm.RING
+    assert (
+        validate_algorithm(AllReduceAlgorithm.UNSPECIFIED, "nccl")
+        is AllReduceAlgorithm.UNSPECIFIED
+    )
+    assert (
+        validate_algorithm(AllReduceAlgorithm.RING, "nccl") is AllReduceAlgorithm.RING
+    )
     assert validate_algorithm(1, "nccl") is AllReduceAlgorithm.RING
     assert validate_algorithm(0, "nccl") is AllReduceAlgorithm.UNSPECIFIED
-    _raises(NotImplementedError, lambda: validate_algorithm(AllReduceAlgorithm.BCUBE, "nccl"), "BCUBE", "gloo", "nccl")
+    _raises(
+        NotImplementedError,
+        lambda: validate_algorithm(AllReduceAlgorithm.BCUBE, "nccl"),
+        "BCUBE",
+        "gloo",
+        "nccl",
+    )
     _raises(ValueError, lambda: validate_algorithm(3, "gloo"), "invalid value", "3")
     _raises(ValueError, lambda: validate_algorithm(-1, "gloo"), "invalid value")
     _raises(ValueError, lambda: validate_algorithm(99, "nccl"), "invalid value")
     for bad in (True, False, "ring", 1.0, None, object()):
         _raises(TypeError, lambda b=bad: validate_algorithm(b, "gloo"), "algorithm")
         _raises(TypeError, lambda b=bad: validate_algorithm(b, "nccl"), "algorithm")
-    _raises(ValueError, lambda: validate_algorithm(AllReduceAlgorithm.RING, "bogus"), "backend")
+    _raises(
+        ValueError,
+        lambda: validate_algorithm(AllReduceAlgorithm.RING, "bogus"),
+        "backend",
+    )
 
 
 def test_validate_reduce_op_matrix():
@@ -593,22 +898,86 @@ def test_validate_reduce_op_matrix():
             if dtype in INTEGER_DTYPES:
                 assert validate_reduce_op(op, dt, "gloo", op="allreduce") is op
             else:
-                _raises(TypeError, lambda o=op: validate_reduce_op(o, dt, "gloo", op="allreduce"), "not supported for dtype", "integer dtype")
-            _raises(NotImplementedError, lambda o=op: validate_reduce_op(o, dt, "nccl", op="allreduce"), "nccl", "SUM, PRODUCT, MIN, MAX")
+                _raises(
+                    TypeError,
+                    lambda o=op: validate_reduce_op(o, dt, "gloo", op="allreduce"),
+                    "not supported for dtype",
+                    "integer dtype",
+                )
+            _raises(
+                NotImplementedError,
+                lambda o=op: validate_reduce_op(o, dt, "nccl", op="allreduce"),
+                "nccl",
+                "SUM, PRODUCT, MIN, MAX",
+            )
     # BufferInfo accepted as dtype.
-    info = resolve_buffer(np.zeros(4, dtype=np.int32), op="allreduce", name="send_data", backend="gloo")
-    assert validate_reduce_op(CollectiveReduceOp.SUM, info, "gloo", op="allreduce") is CollectiveReduceOp.SUM
-    _raises(ValueError, lambda: validate_reduce_op(CollectiveReduceOp.UNUSED, np.dtype(np.int32), "gloo", op="allreduce"), "UNUSED")
-    _raises(ValueError, lambda: validate_reduce_op(CollectiveReduceOp.UNUSED, np.dtype(np.int32), "nccl", op="allreduce"), "UNUSED")
-    _raises(ValueError, lambda: validate_reduce_op(7, np.dtype(np.int32), "gloo", op="allreduce"), "UNUSED")
-    _raises(ValueError, lambda: validate_reduce_op(99, np.dtype(np.int32), "gloo", op="allreduce"), "invalid value", "99")
-    _raises(ValueError, lambda: validate_reduce_op(-1, np.dtype(np.int32), "gloo", op="allreduce"), "invalid value")
+    info = resolve_buffer(
+        np.zeros(4, dtype=np.int32), op="allreduce", name="send_data", backend="gloo"
+    )
+    assert (
+        validate_reduce_op(CollectiveReduceOp.SUM, info, "gloo", op="allreduce")
+        is CollectiveReduceOp.SUM
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_op(
+            CollectiveReduceOp.UNUSED, np.dtype(np.int32), "gloo", op="allreduce"
+        ),
+        "UNUSED",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_op(
+            CollectiveReduceOp.UNUSED, np.dtype(np.int32), "nccl", op="allreduce"
+        ),
+        "UNUSED",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_op(7, np.dtype(np.int32), "gloo", op="allreduce"),
+        "UNUSED",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_op(99, np.dtype(np.int32), "gloo", op="allreduce"),
+        "invalid value",
+        "99",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_op(-1, np.dtype(np.int32), "gloo", op="allreduce"),
+        "invalid value",
+    )
     for bad in (True, "sum", 1.0, None, object()):
-        _raises(TypeError, lambda b=bad: validate_reduce_op(b, np.dtype(np.int32), "gloo", op="allreduce"), "op")
-    _raises(TypeError, lambda: validate_reduce_op(CollectiveReduceOp.SUM, np.dtype(np.bool_), "gloo", op="allreduce"), "unsupported dtype")
-    _raises(ValueError, lambda: validate_reduce_op(CollectiveReduceOp.SUM, np.dtype(np.int32), "bogus", op="allreduce"), "backend")
+        _raises(
+            TypeError,
+            lambda b=bad: validate_reduce_op(
+                b, np.dtype(np.int32), "gloo", op="allreduce"
+            ),
+            "op",
+        )
+    _raises(
+        TypeError,
+        lambda: validate_reduce_op(
+            CollectiveReduceOp.SUM, np.dtype(np.bool_), "gloo", op="allreduce"
+        ),
+        "unsupported dtype",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_op(
+            CollectiveReduceOp.SUM, np.dtype(np.int32), "bogus", op="allreduce"
+        ),
+        "backend",
+    )
     # Error message names the operator that was passed as the label.
-    _raises(TypeError, lambda: validate_reduce_op(CollectiveReduceOp.BAND, np.dtype(np.float32), "gloo", op="reduce_scatter"), "reduce_scatter: argument 'op'")
+    _raises(
+        TypeError,
+        lambda: validate_reduce_op(
+            CollectiveReduceOp.BAND, np.dtype(np.float32), "gloo", op="reduce_scatter"
+        ),
+        "reduce_scatter: argument 'op'",
+    )
 
 
 def test_validate_tag_policy():
@@ -617,26 +986,59 @@ def test_validate_tag_policy():
     assert validate_tag(7, op="reduce") == 7
     assert validate_tag(np.int64(7), op="reduce") == 7
     assert validate_tag(2**32 - 1, op="reduce") == 2**32 - 1
-    _raises(ValueError, lambda: validate_tag(-1, op="reduce"), "tag", "[0, 4294967295]", "-1")
+    _raises(
+        ValueError,
+        lambda: validate_tag(-1, op="reduce"),
+        "tag",
+        "[0, 4294967295]",
+        "-1",
+    )
     _raises(ValueError, lambda: validate_tag(2**32, op="reduce"), "tag", "4294967295")
     for bad in (True, False, 1.0, "1", object()):
         _raises(TypeError, lambda b=bad: validate_tag(b, op="reduce"), "tag")
     # NCCL: None/0 accepted (ignored); nonzero and invalid types rejected.
     assert validate_tag(None, op="reduce", backend="nccl") == 0
     assert validate_tag(0, op="reduce", backend="nccl") == 0
-    _raises(ValueError, lambda: validate_tag(1, op="reduce", backend="nccl"), "nonzero", "gloo", "nccl")
+    _raises(
+        ValueError,
+        lambda: validate_tag(1, op="reduce", backend="nccl"),
+        "nonzero",
+        "gloo",
+        "nccl",
+    )
     _raises(TypeError, lambda: validate_tag(True, op="reduce", backend="nccl"), "tag")
-    _raises(ValueError, lambda: validate_tag(1, op="reduce", backend="bogus"), "backend")
+    _raises(
+        ValueError, lambda: validate_tag(1, op="reduce", backend="bogus"), "backend"
+    )
 
 
 def test_validate_stream_policy():
     assert validate_stream(None, op="allreduce", backend="gloo") is None
     s = object()
-    _raises(ValueError, lambda: validate_stream(s, op="allreduce", backend="gloo"), "stream", "nccl", "stream=None")
+    _raises(
+        ValueError,
+        lambda: validate_stream(s, op="allreduce", backend="gloo"),
+        "stream",
+        "nccl",
+        "stream=None",
+    )
     assert validate_stream(None, op="allreduce", backend="nccl") is None
-    _raises(TypeError, lambda: validate_stream(s, op="allreduce", backend="nccl"), "stream", "cupy.cuda.Stream")
-    _raises(TypeError, lambda: validate_stream(123, op="allreduce", backend="nccl"), "stream")
-    _raises(ValueError, lambda: validate_stream(None, op="allreduce", backend="bogus"), "backend")
+    _raises(
+        TypeError,
+        lambda: validate_stream(s, op="allreduce", backend="nccl"),
+        "stream",
+        "cupy.cuda.Stream",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_stream(123, op="allreduce", backend="nccl"),
+        "stream",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_stream(None, op="allreduce", backend="bogus"),
+        "backend",
+    )
 
 
 def test_validate_inplace_and_group_name():
@@ -644,14 +1046,29 @@ def test_validate_inplace_and_group_name():
     assert validate_inplace(True, "gloo", op="reduce_scatter") is True
     assert validate_inplace(np.bool_(True), "gloo", op="reduce_scatter") is True
     for bad in (1, 0, "yes", None, 1.0):
-        _raises(TypeError, lambda b=bad: validate_inplace(b, "gloo", op="reduce_scatter"), "inplace")
-    _raises(NotImplementedError, lambda: validate_inplace(True, "nccl", op="reduce_scatter"), "inplace", "gloo", "nccl")
+        _raises(
+            TypeError,
+            lambda b=bad: validate_inplace(b, "gloo", op="reduce_scatter"),
+            "inplace",
+        )
+    _raises(
+        NotImplementedError,
+        lambda: validate_inplace(True, "nccl", op="reduce_scatter"),
+        "inplace",
+        "gloo",
+        "nccl",
+    )
     assert validate_inplace(False, "nccl", op="reduce_scatter") is False
     assert normalize_group_name(None) == "default"
     assert normalize_group_name("g") == "g"
     assert normalize_group_name("default", op="reduce") == "default"
     for bad in (1, b"default", ["default"]):
-        _raises(TypeError, lambda b=bad: normalize_group_name(b, op="reduce"), "group_name", "str or None")
+        _raises(
+            TypeError,
+            lambda b=bad: normalize_group_name(b, op="reduce"),
+            "group_name",
+            "str or None",
+        )
 
 
 def test_check_no_overlap_direct():
@@ -661,11 +1078,27 @@ def test_check_no_overlap_direct():
     tail = resolve_buffer(other, op="allreduce", name="send_data", backend="gloo")
     check_no_overlap(a, tail, op="allreduce")  # disjoint allocations
     check_no_overlap(a, a, op="allreduce", allow_exact=True)
-    _raises(ValueError, lambda: check_no_overlap(a, a, op="allreduce"), "must not alias")
+    _raises(
+        ValueError, lambda: check_no_overlap(a, a, op="allreduce"), "must not alias"
+    )
     part = resolve_buffer(base[2:6], op="allreduce", name="send_data", backend="gloo")
-    _raises(ValueError, lambda: check_no_overlap(a, part, op="allreduce", a_name="send_data", b_name="recv_data"), "overlap partially", "send_data", "recv_data")
-    _raises(ValueError, lambda: check_no_overlap(a, part, op="allreduce", allow_exact=True), "overlap partially")
-    z = resolve_buffer(np.empty(0, dtype=np.int32), op="allreduce", name="send_data", backend="gloo")
+    _raises(
+        ValueError,
+        lambda: check_no_overlap(
+            a, part, op="allreduce", a_name="send_data", b_name="recv_data"
+        ),
+        "overlap partially",
+        "send_data",
+        "recv_data",
+    )
+    _raises(
+        ValueError,
+        lambda: check_no_overlap(a, part, op="allreduce", allow_exact=True),
+        "overlap partially",
+    )
+    z = resolve_buffer(
+        np.empty(0, dtype=np.int32), op="allreduce", name="send_data", backend="gloo"
+    )
     check_no_overlap(a, z, op="allreduce")
     check_no_overlap(z, z, op="allreduce")
     check_no_overlap(None, a, op="allreduce")
@@ -682,35 +1115,144 @@ def _rs_args(send_size=6, recv_size=2, dtype=np.int32):
 
 def test_reduce_scatter_counts_validation():
     send, recv = _rs_args(6, 2)
-    sb, rb, counts, rop = validate_reduce_scatter(send, recv, [1, 2, 3], rank=1, world_size=3)
+    sb, rb, counts, rop = validate_reduce_scatter(
+        send, recv, [1, 2, 3], rank=1, world_size=3
+    )
     assert counts == (1, 2, 3) and rop is CollectiveReduceOp.SUM
     assert sb.size == 6 and rb.size == 2
     # tuple and numpy integer sequence accepted
-    assert validate_reduce_scatter(send, recv, (1, 2, 3), rank=1, world_size=3)[2] == (1, 2, 3)
-    assert validate_reduce_scatter(send, recv, np.array([1, 2, 3]), rank=1, world_size=3)[2] == (1, 2, 3)
+    assert validate_reduce_scatter(send, recv, (1, 2, 3), rank=1, world_size=3)[2] == (
+        1,
+        2,
+        3,
+    )
+    assert validate_reduce_scatter(
+        send, recv, np.array([1, 2, 3]), rank=1, world_size=3
+    )[2] == (1, 2, 3)
     # unequal counts allowed by Gloo
-    assert validate_reduce_scatter(send, recv, [1, 2, 3], rank=1, world_size=3, backend="gloo")[2] == (1, 2, 3)
+    assert validate_reduce_scatter(
+        send, recv, [1, 2, 3], rank=1, world_size=3, backend="gloo"
+    )[2] == (1, 2, 3)
 
-    _raises(ValueError, lambda: validate_reduce_scatter(send, recv, [1, 2], rank=1, world_size=3), "counts", "length", "3")
-    _raises(ValueError, lambda: validate_reduce_scatter(send, recv, [1, 2, 3, 0], rank=1, world_size=3), "counts", "length")
-    _raises(ValueError, lambda: validate_reduce_scatter(send, recv, [1, 2, 2], rank=1, world_size=3), "sum", "send buffer size", "6", "5")
-    _raises(ValueError, lambda: validate_reduce_scatter(send, recv, [1, 2, 4], rank=1, world_size=3), "sum", "7")
-    _raises(ValueError, lambda: validate_reduce_scatter(send, recv, [-1, 2, 5], rank=1, world_size=3), "counts[0]", ">= 0")
-    _raises(ValueError, lambda: validate_reduce_scatter(send, recv, [1, 2, 3], rank=0, world_size=3), "counts[0]", "recv_data", "1")
-    _raises(ValueError, lambda: validate_reduce_scatter(send, np.zeros(3, dtype=np.int32), [1, 2, 3], rank=1, world_size=3), "recv_data", "counts[1]", "2")
-    _raises(ValueError, lambda: validate_reduce_scatter(send, recv, [1, 2, 2**31], rank=1, world_size=3), "INT32_MAX", "2147483647")
-    _raises(ValueError, lambda: validate_reduce_scatter(send, recv, [1, 2, 2**31 - 1], rank=1, world_size=3), "sum")
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(send, recv, [1, 2], rank=1, world_size=3),
+        "counts",
+        "length",
+        "3",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(send, recv, [1, 2, 3, 0], rank=1, world_size=3),
+        "counts",
+        "length",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(send, recv, [1, 2, 2], rank=1, world_size=3),
+        "sum",
+        "send buffer size",
+        "6",
+        "5",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(send, recv, [1, 2, 4], rank=1, world_size=3),
+        "sum",
+        "7",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(send, recv, [-1, 2, 5], rank=1, world_size=3),
+        "counts[0]",
+        ">= 0",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(send, recv, [1, 2, 3], rank=0, world_size=3),
+        "counts[0]",
+        "recv_data",
+        "1",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(
+            send, np.zeros(3, dtype=np.int32), [1, 2, 3], rank=1, world_size=3
+        ),
+        "recv_data",
+        "counts[1]",
+        "2",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(
+            send, recv, [1, 2, 2**31], rank=1, world_size=3
+        ),
+        "INT32_MAX",
+        "2147483647",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(
+            send, recv, [1, 2, 2**31 - 1], rank=1, world_size=3
+        ),
+        "sum",
+    )
     # types
     for bad in ([1.0, 2, 3], [1, 2.0, 3], [1, "2", 3]):
-        _raises(TypeError, lambda b=bad: validate_reduce_scatter(send, recv, b, rank=1, world_size=3), "counts[")
+        _raises(
+            TypeError,
+            lambda b=bad: validate_reduce_scatter(send, recv, b, rank=1, world_size=3),
+            "counts[",
+        )
     for bad in ([True, 2, 3], [1, False, 3]):
-        _raises(TypeError, lambda b=bad: validate_reduce_scatter(send, recv, b, rank=1, world_size=3), "bool", "counts[")
+        _raises(
+            TypeError,
+            lambda b=bad: validate_reduce_scatter(send, recv, b, rank=1, world_size=3),
+            "bool",
+            "counts[",
+        )
     for bad in (None, "123", b"123", 123, [1, 2.0, 3], [1, 2, 3.0]):
-        _raises(TypeError, lambda b=bad: validate_reduce_scatter(send, recv, b, rank=1, world_size=3), "counts")
-    _raises(TypeError, lambda: validate_reduce_scatter(np.arange(6, dtype=np.int32), np.zeros(2, dtype=np.float64), [1, 2, 3], rank=1, world_size=3), "same dtype")
+        _raises(
+            TypeError,
+            lambda b=bad: validate_reduce_scatter(send, recv, b, rank=1, world_size=3),
+            "counts",
+        )
+    _raises(
+        TypeError,
+        lambda: validate_reduce_scatter(
+            np.arange(6, dtype=np.int32),
+            np.zeros(2, dtype=np.float64),
+            [1, 2, 3],
+            rank=1,
+            world_size=3,
+        ),
+        "same dtype",
+    )
     # direct validate_counts helper (same rules)
-    assert validate_counts([1, 2, 3], world_size=3, send_size=6, recv_size=2, backend="gloo", rank=1, op="reduce_scatter") == (1, 2, 3)
-    _raises(ValueError, lambda: validate_counts([1, 2, 3], world_size=3, send_size=6, recv_size=2, backend="nccl", rank=1, op="reduce_scatter"), "nccl", "equal counts")
+    assert validate_counts(
+        [1, 2, 3],
+        world_size=3,
+        send_size=6,
+        recv_size=2,
+        backend="gloo",
+        rank=1,
+        op="reduce_scatter",
+    ) == (1, 2, 3)
+    _raises(
+        ValueError,
+        lambda: validate_counts(
+            [1, 2, 3],
+            world_size=3,
+            send_size=6,
+            recv_size=2,
+            backend="nccl",
+            rank=1,
+            op="reduce_scatter",
+        ),
+        "nccl",
+        "equal counts",
+    )
 
 
 def test_reduce_scatter_nccl_requires_equal_counts():
@@ -725,7 +1267,9 @@ def test_reduce_scatter_nccl_requires_equal_counts():
     for bad_counts in ([1, 2, 3], [2, 3, 5], [0, 2, 4]):
         _raises(
             ValueError,
-            lambda c=bad_counts: validate_reduce_scatter(send, recv, c, rank=1, world_size=3, backend="nccl"),
+            lambda c=bad_counts: validate_reduce_scatter(
+                send, recv, c, rank=1, world_size=3, backend="nccl"
+            ),
             "nccl",
             "equal counts",
             "reduce_scatter is equal-length only",
@@ -733,27 +1277,50 @@ def test_reduce_scatter_nccl_requires_equal_counts():
     # host buffers rejected for NCCL
     _raises(
         TypeError,
-        lambda: validate_reduce_scatter(np.arange(6, dtype=np.int32), np.zeros(2, dtype=np.int32), [2, 2, 2], rank=1, world_size=3, backend="nccl"),
+        lambda: validate_reduce_scatter(
+            np.arange(6, dtype=np.int32),
+            np.zeros(2, dtype=np.int32),
+            [2, 2, 2],
+            rank=1,
+            world_size=3,
+            backend="nccl",
+        ),
         "host",
         "nccl",
     )
     # inplace=True on NCCL -> NotImplementedError (even with valid buffers/counts)
     _raises(
         NotImplementedError,
-        lambda: validate_reduce_scatter(send, recv, [2, 2, 2], rank=1, world_size=3, backend="nccl", inplace=True),
+        lambda: validate_reduce_scatter(
+            send, recv, [2, 2, 2], rank=1, world_size=3, backend="nccl", inplace=True
+        ),
         "inplace",
         "gloo",
     )
     # wrong send/recv sizes with equal counts
     _raises(
         ValueError,
-        lambda: validate_reduce_scatter(fake_device(np.arange(4, dtype=np.int32)), recv, [2, 2, 2], rank=1, world_size=3, backend="nccl"),
+        lambda: validate_reduce_scatter(
+            fake_device(np.arange(4, dtype=np.int32)),
+            recv,
+            [2, 2, 2],
+            rank=1,
+            world_size=3,
+            backend="nccl",
+        ),
         "sum",
         "4",
     )
     _raises(
         ValueError,
-        lambda: validate_reduce_scatter(send, fake_device(np.zeros(3, dtype=np.int32)), [2, 2, 2], rank=1, world_size=3, backend="nccl"),
+        lambda: validate_reduce_scatter(
+            send,
+            fake_device(np.zeros(3, dtype=np.int32)),
+            [2, 2, 2],
+            rank=1,
+            world_size=3,
+            backend="nccl",
+        ),
         "recv_data",
         "counts[1]",
     )
@@ -763,22 +1330,64 @@ def test_reduce_scatter_inplace_rules():
     base = np.arange(6, dtype=np.int32)
     # rank 1 owns base[1:3] for counts [1,2,3]
     view = base[1:3]
-    sb, rb, counts, _ = validate_reduce_scatter(base, view, [1, 2, 3], rank=1, world_size=3, inplace=True)
+    sb, rb, counts, _ = validate_reduce_scatter(
+        base, view, [1, 2, 3], rank=1, world_size=3, inplace=True
+    )
     assert rb.ptr == sb.ptr + 1 * 4 and rb.size == 2
     # rank 2 owns base[3:6]
-    sb, rb, _, _ = validate_reduce_scatter(base, base[3:6], [1, 2, 3], rank=2, world_size=3, inplace=True)
+    sb, rb, _, _ = validate_reduce_scatter(
+        base, base[3:6], [1, 2, 3], rank=2, world_size=3, inplace=True
+    )
     assert rb.ptr == sb.ptr + 3 * 4 and rb.size == 3
     # wrong slice / wrong offset / wrong size / send alone
-    _raises(ValueError, lambda: validate_reduce_scatter(base, base[0:2], [1, 2, 3], rank=1, world_size=3, inplace=True), "inplace=True", "contiguous slice", "recv.ptr")
-    _raises(ValueError, lambda: validate_reduce_scatter(base, base[2:4], [1, 2, 3], rank=1, world_size=3, inplace=True), "inplace=True", "recv.ptr")
-    _raises(ValueError, lambda: validate_reduce_scatter(base, view, [1, 2, 3], rank=1, world_size=3), "overlap")
-    _raises(ValueError, lambda: validate_reduce_scatter(base, base[:2], [2, 2, 2], rank=0, world_size=3), "overlap")
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(
+            base, base[0:2], [1, 2, 3], rank=1, world_size=3, inplace=True
+        ),
+        "inplace=True",
+        "contiguous slice",
+        "recv.ptr",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(
+            base, base[2:4], [1, 2, 3], rank=1, world_size=3, inplace=True
+        ),
+        "inplace=True",
+        "recv.ptr",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(base, view, [1, 2, 3], rank=1, world_size=3),
+        "overlap",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(
+            base, base[:2], [2, 2, 2], rank=0, world_size=3
+        ),
+        "overlap",
+    )
     # inplace=True requires a writable send buffer.
     readonly = base.copy()
     readonly.flags.writeable = False
-    _raises(ValueError, lambda: validate_reduce_scatter(readonly, base[1:3], [1, 2, 3], rank=1, world_size=3, inplace=True), "writable", "send_data")
+    _raises(
+        ValueError,
+        lambda: validate_reduce_scatter(
+            readonly, base[1:3], [1, 2, 3], rank=1, world_size=3, inplace=True
+        ),
+        "writable",
+        "send_data",
+    )
     # non-bool inplace
-    _raises(TypeError, lambda: validate_reduce_scatter(base, view, [1, 2, 3], rank=1, world_size=3, inplace=1), "inplace")
+    _raises(
+        TypeError,
+        lambda: validate_reduce_scatter(
+            base, view, [1, 2, 3], rank=1, world_size=3, inplace=1
+        ),
+        "inplace",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -791,19 +1400,92 @@ def test_allgatherv_validation():
     recv = np.zeros(6, dtype=np.int32)
     sb, rb, counts = validate_allgatherv(send, recv, [1, 2, 3], rank=1, world_size=3)
     assert counts == (1, 2, 3) and sb.size == 2 and rb.size == 6
-    _raises(ValueError, lambda: validate_allgatherv(send, recv, [1, 2, 2], rank=1, world_size=3), "sum", "receive buffer size", "6", "5")
-    _raises(ValueError, lambda: validate_allgatherv(send, recv, [2, 1, 3], rank=1, world_size=3), "send_data", "counts[1]", "1")
-    _raises(ValueError, lambda: validate_allgatherv(send, recv, [1, 2], rank=1, world_size=3), "length")
-    _raises(ValueError, lambda: validate_allgatherv(send, recv, [1, 2, 3, 0], rank=1, world_size=3), "length")
-    _raises(ValueError, lambda: validate_allgatherv(send, recv, [1, -1, 5], rank=1, world_size=3), "counts[1]", ">= 0")
-    _raises(ValueError, lambda: validate_allgatherv(send, recv, [1, 2, 2**31], rank=1, world_size=3), "INT32_MAX")
-    _raises(TypeError, lambda: validate_allgatherv(send, recv, [1, True, 3], rank=1, world_size=3), "bool")
-    _raises(TypeError, lambda: validate_allgatherv(np.arange(2, dtype=np.int32), np.zeros(6, dtype=np.float32), [1, 2, 3], rank=1, world_size=3), "same dtype")
-    _raises(ValueError, lambda: validate_allgatherv(np.arange(2, dtype=np.int32), np.zeros(6, dtype=np.int32), [1, 2, 3], rank=2, world_size=3), "send_data", "counts[2]")
-    _raises(NotImplementedError, lambda: validate_allgatherv(send, recv, [1, 2, 3], rank=1, world_size=3, backend="nccl"), "allgatherv", "gloo")
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(send, recv, [1, 2, 2], rank=1, world_size=3),
+        "sum",
+        "receive buffer size",
+        "6",
+        "5",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(send, recv, [2, 1, 3], rank=1, world_size=3),
+        "send_data",
+        "counts[1]",
+        "1",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(send, recv, [1, 2], rank=1, world_size=3),
+        "length",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(send, recv, [1, 2, 3, 0], rank=1, world_size=3),
+        "length",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(send, recv, [1, -1, 5], rank=1, world_size=3),
+        "counts[1]",
+        ">= 0",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(send, recv, [1, 2, 2**31], rank=1, world_size=3),
+        "INT32_MAX",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_allgatherv(send, recv, [1, True, 3], rank=1, world_size=3),
+        "bool",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_allgatherv(
+            np.arange(2, dtype=np.int32),
+            np.zeros(6, dtype=np.float32),
+            [1, 2, 3],
+            rank=1,
+            world_size=3,
+        ),
+        "same dtype",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(
+            np.arange(2, dtype=np.int32),
+            np.zeros(6, dtype=np.int32),
+            [1, 2, 3],
+            rank=2,
+            world_size=3,
+        ),
+        "send_data",
+        "counts[2]",
+    )
+    _raises(
+        NotImplementedError,
+        lambda: validate_allgatherv(
+            send, recv, [1, 2, 3], rank=1, world_size=3, backend="nccl"
+        ),
+        "allgatherv",
+        "gloo",
+    )
     base = np.arange(12, dtype=np.int32)
-    _raises(ValueError, lambda: validate_allgatherv(base[:2], base[1:7], [2, 2, 2], rank=0, world_size=3), "overlap")
-    _raises(ValueError, lambda: validate_allgatherv(send, recv, [1, 2, 3], rank=1, world_size=4), "length", "4")
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(
+            base[:2], base[1:7], [2, 2, 2], rank=0, world_size=3
+        ),
+        "overlap",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allgatherv(send, recv, [1, 2, 3], rank=1, world_size=4),
+        "length",
+        "4",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -816,7 +1498,9 @@ def test_nccl_host_buffers_rejected_with_clear_error():
     for data in (arr, bytearray(16), memoryview(bytearray(16)), b"\x00" * 16):
         _raises(
             TypeError,
-            lambda d=data: validate_allreduce(d, fake_device(np.zeros(4, dtype=np.int32)), backend="nccl"),
+            lambda d=data: validate_allreduce(
+                d, fake_device(np.zeros(4, dtype=np.int32)), backend="nccl"
+            ),
             "nccl",
             "send_data",
         )
@@ -833,33 +1517,94 @@ def test_nccl_host_buffers_rejected_with_clear_error():
         )
     # CuPy arrays passed to Gloo are rejected too.
     dev = fake_device(arr)
-    _raises(TypeError, lambda: validate_allreduce(dev, dev, backend="gloo"), "gloo", "host", "cupy")
-    _raises(TypeError, lambda: validate_allreduce(dev, dev, backend="gloo"), "send_data")
+    _raises(
+        TypeError,
+        lambda: validate_allreduce(dev, dev, backend="gloo"),
+        "gloo",
+        "host",
+        "cupy",
+    )
+    _raises(
+        TypeError, lambda: validate_allreduce(dev, dev, backend="gloo"), "send_data"
+    )
 
 
 def test_nccl_fake_device_allreduce_and_ops():
     send = fake_device(np.arange(4, dtype=np.float32))
     recv = fake_device(np.zeros(4, dtype=np.float32))
-    sb, rb, op, algo = validate_allreduce(send, recv, op=CollectiveReduceOp.PRODUCT, algorithm=AllReduceAlgorithm.RING, backend="nccl", device_id=0)
+    sb, rb, op, algo = validate_allreduce(
+        send,
+        recv,
+        op=CollectiveReduceOp.PRODUCT,
+        algorithm=AllReduceAlgorithm.RING,
+        backend="nccl",
+        device_id=0,
+    )
     assert sb.ptr == send.data.ptr and rb.ptr == recv.data.ptr
     assert sb.size == 4 and sb.is_device and sb.dtype == np.dtype(np.float32)
     assert op is CollectiveReduceOp.PRODUCT and algo is AllReduceAlgorithm.RING
     # algorithms accepted by nccl: RING and UNSPECIFIED
     for algo in (AllReduceAlgorithm.RING, AllReduceAlgorithm.UNSPECIFIED, 1, 0):
         validate_allreduce(send, recv, algorithm=algo, backend="nccl")
-    _raises(NotImplementedError, lambda: validate_allreduce(send, recv, algorithm=AllReduceAlgorithm.BCUBE, backend="nccl"), "BCUBE", "nccl", "gloo")
-    _raises(ValueError, lambda: validate_allreduce(send, recv, algorithm=5, backend="nccl"), "invalid value")
-    _raises(TypeError, lambda: validate_allreduce(send, recv, algorithm="ring", backend="nccl"), "algorithm")
+    _raises(
+        NotImplementedError,
+        lambda: validate_allreduce(
+            send, recv, algorithm=AllReduceAlgorithm.BCUBE, backend="nccl"
+        ),
+        "BCUBE",
+        "nccl",
+        "gloo",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(send, recv, algorithm=5, backend="nccl"),
+        "invalid value",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_allreduce(send, recv, algorithm="ring", backend="nccl"),
+        "algorithm",
+    )
     # ops limited to SUM/PRODUCT/MIN/MAX
-    for op in (CollectiveReduceOp.BAND, CollectiveReduceOp.BOR, CollectiveReduceOp.BXOR):
-        _raises(NotImplementedError, lambda o=op: validate_allreduce(send, recv, op=o, backend="nccl"), "nccl", "SUM, PRODUCT, MIN, MAX")
-    _raises(ValueError, lambda: validate_allreduce(send, recv, op=CollectiveReduceOp.UNUSED, backend="nccl"), "UNUSED")
+    for op in (
+        CollectiveReduceOp.BAND,
+        CollectiveReduceOp.BOR,
+        CollectiveReduceOp.BXOR,
+    ):
+        _raises(
+            NotImplementedError,
+            lambda o=op: validate_allreduce(send, recv, op=o, backend="nccl"),
+            "nccl",
+            "SUM, PRODUCT, MIN, MAX",
+        )
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(
+            send, recv, op=CollectiveReduceOp.UNUSED, backend="nccl"
+        ),
+        "UNUSED",
+    )
     # unsupported dtype / readonly device array / non-contiguous device array
-    _raises(TypeError, lambda: validate_allreduce(fake_device(np.zeros(4, dtype=np.int16)), recv, backend="nccl"), "unsupported dtype")
+    _raises(
+        TypeError,
+        lambda: validate_allreduce(
+            fake_device(np.zeros(4, dtype=np.int16)), recv, backend="nccl"
+        ),
+        "unsupported dtype",
+    )
     ro = fake_device(np.zeros(4, dtype=np.float32), writeable=False)
-    _raises(ValueError, lambda: validate_allreduce(send, ro, backend="nccl"), "writable", "recv_data")
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(send, ro, backend="nccl"),
+        "writable",
+        "recv_data",
+    )
     noncontig = fake_device(np.zeros(4, dtype=np.float32), c_contiguous=False)
-    _raises(ValueError, lambda: validate_allreduce(send, noncontig, backend="nccl"), "C-contiguous")
+    _raises(
+        ValueError,
+        lambda: validate_allreduce(send, noncontig, backend="nccl"),
+        "C-contiguous",
+    )
 
 
 def test_scatter_block_form_nccl_only():
@@ -868,7 +1613,9 @@ def test_scatter_block_form_nccl_only():
     frecv = fake_device(recv)
     block_array = np.arange(6, dtype=np.int32).reshape(3, 2)
     block = fake_device(block_array)
-    plan, rb, root = validate_scatter(block, frecv, root=1, rank=1, world_size=3, backend="nccl", device_id=0)
+    plan, rb, root = validate_scatter(
+        block, frecv, root=1, rank=1, world_size=3, backend="nccl", device_id=0
+    )
     assert root == 1 and rb.array is frecv and len(plan) == 3
     assert [p.ptr for p in plan] == [block.data.ptr + i * 2 * 4 for i in range(3)]
     assert [p.size for p in plan] == [2, 2, 2]
@@ -878,41 +1625,106 @@ def test_scatter_block_form_nccl_only():
     recv4 = fake_device(np.zeros(4, dtype=np.int32))
     block3d = fake_device(np.arange(12, dtype=np.int32).reshape(3, 2, 2))
     plan, _, _ = validate_scatter(block3d, recv4, world_size=3, backend="nccl")
-    assert [p.size for p in plan] == [4, 4, 4] and [p.shape for p in plan] == [(2, 2)] * 3
+    assert [p.size for p in plan] == [4, 4, 4] and [p.shape for p in plan] == [
+        (2, 2)
+    ] * 3
     assert [p.ptr for p in plan] == [block3d.data.ptr + i * 16 for i in range(3)]
     # wrong shape[0], wrong total size
     _raises(
         ValueError,
-        lambda: validate_scatter(fake_device(np.arange(8, dtype=np.int32).reshape(4, 2)), frecv, world_size=3, backend="nccl"),
-        "shape[0]", "world_size = 3", "got shape=(4, 2)",
+        lambda: validate_scatter(
+            fake_device(np.arange(8, dtype=np.int32).reshape(4, 2)),
+            frecv,
+            world_size=3,
+            backend="nccl",
+        ),
+        "shape[0]",
+        "world_size = 3",
+        "got shape=(4, 2)",
     )
     # shape[0] == P but wrong total size: (3, 1) block has 3 elements vs 3*2.
     _raises(
         ValueError,
-        lambda: validate_scatter(fake_device(np.arange(3, dtype=np.int32).reshape(3, 1)), frecv, world_size=3, backend="nccl"),
-        "wrong size", "send_data", "world_size * recv_data.size = 3 * 2", "3 elements",
+        lambda: validate_scatter(
+            fake_device(np.arange(3, dtype=np.int32).reshape(3, 1)),
+            frecv,
+            world_size=3,
+            backend="nccl",
+        ),
+        "wrong size",
+        "send_data",
+        "world_size * recv_data.size = 3 * 2",
+        "3 elements",
     )
-    _raises(ValueError, lambda: validate_scatter(fake_device(np.arange(6, dtype=np.int32).reshape(3, 2)), frecv, world_size=2, backend="nccl"), "shape[0]", "world_size = 2")
-    _raises(TypeError, lambda: validate_scatter(fake_device(np.zeros((3, 2), dtype=np.float32)), frecv, world_size=3, backend="nccl"), "same dtype")
-    _raises(ValueError, lambda: validate_scatter(fake_device(np.arange(6, dtype=np.int32)), frecv, world_size=3, backend="nccl"), "shape[0]")
+    _raises(
+        ValueError,
+        lambda: validate_scatter(
+            fake_device(np.arange(6, dtype=np.int32).reshape(3, 2)),
+            frecv,
+            world_size=2,
+            backend="nccl",
+        ),
+        "shape[0]",
+        "world_size = 2",
+    )
+    _raises(
+        TypeError,
+        lambda: validate_scatter(
+            fake_device(np.zeros((3, 2), dtype=np.float32)),
+            frecv,
+            world_size=3,
+            backend="nccl",
+        ),
+        "same dtype",
+    )
+    _raises(
+        ValueError,
+        lambda: validate_scatter(
+            fake_device(np.arange(6, dtype=np.int32)),
+            frecv,
+            world_size=3,
+            backend="nccl",
+        ),
+        "shape[0]",
+    )
     # wrong total for a correctly-shaped block: P=2, recv N=2, block (2,3) -> 6 != 4
     _raises(
         ValueError,
-        lambda: validate_scatter(fake_device(np.arange(6, dtype=np.int32).reshape(2, 3)), frecv, world_size=2, backend="nccl"),
-        "wrong size", "send_data", "2 * 2", "6 elements",
+        lambda: validate_scatter(
+            fake_device(np.arange(6, dtype=np.int32).reshape(2, 3)),
+            frecv,
+            world_size=2,
+            backend="nccl",
+        ),
+        "wrong size",
+        "send_data",
+        "2 * 2",
+        "6 elements",
     )
     # host block rejected for NCCL
-    _raises(TypeError, lambda: validate_scatter(block_array, recv, world_size=3, backend="nccl"), "host", "nccl")
+    _raises(
+        TypeError,
+        lambda: validate_scatter(block_array, recv, world_size=3, backend="nccl"),
+        "host",
+        "nccl",
+    )
     # root list on NCCL with device arrays is accepted and returns per-slice ptrs
     dev_slices = [fake_device(np.arange(2, dtype=np.int32) + i) for i in range(3)]
     plan, _, _ = validate_scatter(dev_slices, frecv, world_size=3, backend="nccl")
     assert [p.ptr for p in plan] == [s.data.ptr for s in dev_slices]
     # list containing a host array is rejected
     mixed = [dev_slices[0], dev_slices[1], np.zeros(2, dtype=np.int32)]
-    _raises(TypeError, lambda: validate_scatter(mixed, frecv, world_size=3, backend="nccl"), "send_data[2]", "host")
+    _raises(
+        TypeError,
+        lambda: validate_scatter(mixed, frecv, world_size=3, backend="nccl"),
+        "send_data[2]",
+        "host",
+    )
     # non-root with NCCL ignores send_data entirely
     for ignored in (None, [], "junk", block_array):
-        plan, rb, root = validate_scatter(ignored, frecv, root=2, rank=0, world_size=3, backend="nccl")
+        plan, rb, root = validate_scatter(
+            ignored, frecv, root=2, rank=0, world_size=3, backend="nccl"
+        )
         assert plan is None and rb.array is frecv and root == 2
 
 
@@ -965,7 +1777,9 @@ def test_spy_allreduce_pass_through_and_inplace(spy_xp):
     pg = _make_gloo_pg(rank=0, world_size=2)
     send = np.arange(5, dtype=np.int32)
     recv = np.empty(5, dtype=np.int32)
-    pg.allreduce(send, recv, op=CollectiveReduceOp.SUM, algorithm=AllReduceAlgorithm.BCUBE, tag=7)
+    pg.allreduce(
+        send, recv, op=CollectiveReduceOp.SUM, algorithm=AllReduceAlgorithm.BCUBE, tag=7
+    )
     assert len(spy_xp.calls) == 1
     name, args, kwargs = spy_xp.calls[0]
     assert name == "allreduce" and kwargs == {}
@@ -990,8 +1804,13 @@ def test_spy_allreduce_pass_through_and_inplace(spy_xp):
     # UNSPECIFIED passes through to the Gloo UNSPECIFIED enum, not BCUBE/auto.
     spy_xp.calls.clear()
     pg.allreduce(send, recv, algorithm=AllReduceAlgorithm.UNSPECIFIED)
-    assert spy_xp.calls[0][1][6] == AllReduceAlgorithmMappingGloo[AllReduceAlgorithm.UNSPECIFIED]
-    assert spy_xp.calls[0][1][6] != AllReduceAlgorithmMappingGloo[AllReduceAlgorithm.BCUBE]
+    assert (
+        spy_xp.calls[0][1][6]
+        == AllReduceAlgorithmMappingGloo[AllReduceAlgorithm.UNSPECIFIED]
+    )
+    assert (
+        spy_xp.calls[0][1][6] != AllReduceAlgorithmMappingGloo[AllReduceAlgorithm.BCUBE]
+    )
 
 
 def test_spy_legacy_positional_call_and_tag_passthrough(spy_xp):
@@ -1011,7 +1830,11 @@ def test_spy_legacy_positional_call_and_tag_passthrough(spy_xp):
     # reduce tag passthrough
     spy_xp.calls.clear()
     pg.reduce(send, recv, root=1, tag=23)
-    assert spy_xp.calls[-1][0] == "reduce" and spy_xp.calls[-1][1][7] == 23 and spy_xp.calls[-1][1][6] == 1
+    assert (
+        spy_xp.calls[-1][0] == "reduce"
+        and spy_xp.calls[-1][1][7] == 23
+        and spy_xp.calls[-1][1][6] == 1
+    )
     # allgather/alltoall/broadcast/gather tag passthrough
     recv4 = np.zeros(8, dtype=np.float32)
     for method, receiver in (("allgather", recv4), ("broadcast", recv)):
@@ -1065,7 +1888,13 @@ def test_spy_nonroot_pointer_safety(spy_xp):
     send = np.arange(4, dtype=np.int32)
     pg.reduce(send, None, root=0)
     name, args, _ = spy_xp.calls[-1]
-    assert name == "reduce" and args[1] == send.ctypes.data and args[2] == 0 and args[3] == 4 and args[6] == 0
+    assert (
+        name == "reduce"
+        and args[1] == send.ctypes.data
+        and args[2] == 0
+        and args[3] == 4
+        and args[6] == 0
+    )
     spy_xp.calls.clear()
     readonly = np.zeros(2, dtype=np.float32)
     readonly.flags.writeable = False
@@ -1076,7 +1905,13 @@ def test_spy_nonroot_pointer_safety(spy_xp):
     spy_xp.calls.clear()
     pg.gather(send, None, root=0)
     name, args, _ = spy_xp.calls[-1]
-    assert name == "gather" and args[1] == send.ctypes.data and args[2] == 0 and args[3] == 4 and args[5] == 0
+    assert (
+        name == "gather"
+        and args[1] == send.ctypes.data
+        and args[2] == 0
+        and args[3] == 4
+        and args[5] == 0
+    )
     spy_xp.calls.clear()
     pg.gather(send, np.zeros(1, dtype=np.float32), root=0)
     assert spy_xp.calls[-1][1][2] == 0
@@ -1086,7 +1921,12 @@ def test_spy_nonroot_pointer_safety(spy_xp):
     spy_xp.calls.clear()
     pg.broadcast(np.arange(3, dtype=np.float32), recv, root=0)
     name, args, _ = spy_xp.calls[-1]
-    assert name == "broadcast" and args[1] == recv.ctypes.data and args[2] == recv.ctypes.data and args[3] == 4
+    assert (
+        name == "broadcast"
+        and args[1] == recv.ctypes.data
+        and args[2] == recv.ctypes.data
+        and args[3] == 4
+    )
     # broadcast root with send_data=None -> recv pointer used as source
     pg0 = _make_gloo_pg(rank=0, world_size=2)
     spy_xp.calls.clear()
@@ -1109,12 +1949,24 @@ def test_spy_other_ops_pass_through(spy_xp):
     # allgather
     pg.allgather(send, recv, tag=2)
     name, args, _ = spy_xp.calls[-1]
-    assert name == "allgather" and args[1] == send.ctypes.data and args[2] == recv.ctypes.data and args[3] == 4 and args[5] == 2
+    assert (
+        name == "allgather"
+        and args[1] == send.ctypes.data
+        and args[2] == recv.ctypes.data
+        and args[3] == 4
+        and args[5] == 2
+    )
     # alltoall
     spy_xp.calls.clear()
     pg.alltoall(send, recv[:4], tag=3)
     name, args, _ = spy_xp.calls[-1]
-    assert name == "all_to_all" and args[1] == send.ctypes.data and args[2] == recv.ctypes.data and args[3] == 4 and args[5] == 3
+    assert (
+        name == "all_to_all"
+        and args[1] == send.ctypes.data
+        and args[2] == recv.ctypes.data
+        and args[3] == 4
+        and args[5] == 3
+    )
     # reduce_scatter: full send size and per-rank counts list.  Gloo
     # reduce_scatter is Linux-only: on other platforms the Python boundary
     # must raise a clear NotImplementedError before touching the binding
@@ -1240,18 +2092,31 @@ def test_spy_invalid_inputs_make_zero_native_calls(spy_xp, scenario):
         elif scenario == "scatter_wrong_slices":
             pg.scatter([np.arange(6, dtype=np.int32)] * 2, np.zeros(6, dtype=np.int32))
         elif scenario == "scatter_wrong_slice_size":
-            pg.scatter([np.arange(6, dtype=np.int32), np.arange(5, dtype=np.int32), np.arange(6, dtype=np.int32)], np.zeros(6, dtype=np.int32))
+            pg.scatter(
+                [
+                    np.arange(6, dtype=np.int32),
+                    np.arange(5, dtype=np.int32),
+                    np.arange(6, dtype=np.int32),
+                ],
+                np.zeros(6, dtype=np.int32),
+            )
         elif scenario == "scatter_block_gloo":
-            pg.scatter(np.arange(18, dtype=np.int32).reshape(3, 6), np.zeros(6, dtype=np.int32))
+            pg.scatter(
+                np.arange(18, dtype=np.int32).reshape(3, 6), np.zeros(6, dtype=np.int32)
+            )
         elif scenario == "zero_readonly":
             z = np.empty(0, dtype=np.float32)
             ro = np.empty(0, dtype=np.float32)
             ro.flags.writeable = False
             pg.allreduce(z, ro)
         elif scenario == "bad_dtype":
-            pg.allreduce(np.arange(6, dtype=np.complex64), np.zeros(6, dtype=np.complex64))
+            pg.allreduce(
+                np.arange(6, dtype=np.complex64), np.zeros(6, dtype=np.complex64)
+            )
         elif scenario == "non_native":
-            swapped = np.arange(6, dtype=np.int32).astype(np.dtype("<i4").newbyteorder(">"))
+            swapped = np.arange(6, dtype=np.int32).astype(
+                np.dtype("<i4").newbyteorder(">")
+            )
             pg.allreduce(swapped, recv)
         elif scenario == "mismatched_len":
             pg.gather(np.arange(2, dtype=np.int32), np.zeros(4, dtype=np.int32), root=0)
@@ -1280,10 +2145,14 @@ def test_spy_other_invalid_inputs_make_zero_native_calls(spy_xp, scenario):
     recv6 = np.zeros(6, dtype=np.int32)
     if scenario == "allreduce_bad_algorithm":
         with pytest.raises(ValueError):
-            pg.allreduce(np.arange(3, dtype=np.int32), np.zeros(3, dtype=np.int32), algorithm=99)
+            pg.allreduce(
+                np.arange(3, dtype=np.int32), np.zeros(3, dtype=np.int32), algorithm=99
+            )
     elif scenario == "allreduce_bad_tag":
         with pytest.raises(ValueError):
-            pg.allreduce(np.arange(3, dtype=np.int32), np.zeros(3, dtype=np.int32), tag=2**32)
+            pg.allreduce(
+                np.arange(3, dtype=np.int32), np.zeros(3, dtype=np.int32), tag=2**32
+            )
     elif scenario == "broadcast_bad_tag_type":
         with pytest.raises(TypeError):
             pg.broadcast(
@@ -1297,7 +2166,12 @@ def test_spy_other_invalid_inputs_make_zero_native_calls(spy_xp, scenario):
             pg.allgatherv(send2, recv6, [0, 2, 4])
     elif scenario == "reduce_scatter_bad_slice":
         with pytest.raises(ValueError):
-            pg.reduce_scatter(np.arange(6, dtype=np.int32), np.zeros(2, dtype=np.int32), [1, 2, 3], inplace=True)
+            pg.reduce_scatter(
+                np.arange(6, dtype=np.int32),
+                np.zeros(2, dtype=np.int32),
+                [1, 2, 3],
+                inplace=True,
+            )
     assert spy_xp.calls == [], scenario
 
 
@@ -1414,7 +2288,16 @@ async def test_rankactor_gloo_cross_cutting_args():
     actor = _make_rank_actor("gloo")
     send = np.arange(4, dtype=np.int32)
     recv = np.zeros(4, dtype=np.int32)
-    for method in ("reduce", "gather", "scatter", "allreduce", "allgather", "reduce_scatter", "alltoall", "broadcast"):
+    for method in (
+        "reduce",
+        "gather",
+        "scatter",
+        "allreduce",
+        "allgather",
+        "reduce_scatter",
+        "alltoall",
+        "broadcast",
+    ):
         actor._fake_pg.calls.clear()
         fn = getattr(actor, method)
         with pytest.raises(ValueError, match="stream"):
@@ -1455,7 +2338,9 @@ async def test_rankactor_nccl_cross_cutting_args_without_cupy_gpu():
     send = np.arange(4, dtype=np.int32)
     recv = np.zeros(4, dtype=np.int32)
     # RING/UNSPECIFIED accepted; BCUBE / invalid rejected.
-    await actor.allreduce(send, recv, algorithm=AllReduceAlgorithm.RING, stream=None, tag=0)
+    await actor.allreduce(
+        send, recv, algorithm=AllReduceAlgorithm.RING, stream=None, tag=0
+    )
     assert actor._fake_pg.calls[-1][0] == "allreduce"
     await actor.allreduce(send, recv, algorithm=AllReduceAlgorithm.UNSPECIFIED)
     assert actor._fake_pg.calls[-1][0] == "allreduce"
@@ -1520,7 +2405,11 @@ def test_public_allreduce_signature_and_forwarding(monkeypatch):
     assert params[6].kind is inspect.Parameter.KEYWORD_ONLY
     assert params[6].default is AllReduceAlgorithm.RING
     assert params[2].default is CollectiveReduceOp.SUM
-    assert params[3].default == 0 and params[4].default == "default" and params[5].default is None
+    assert (
+        params[3].default == 0
+        and params[4].default == "default"
+        and params[5].default is None
+    )
 
     calls = []
 
@@ -1550,7 +2439,11 @@ def test_public_allreduce_signature_and_forwarding(monkeypatch):
     # algorithm is forwarded; group_name=None normalizes to "default".
     asyncio.run(
         core_mod.allreduce(
-            send, recv, op=CollectiveReduceOp.MAX, tag=7, group_name=None,
+            send,
+            recv,
+            op=CollectiveReduceOp.MAX,
+            tag=7,
+            group_name=None,
             algorithm=AllReduceAlgorithm.BCUBE,
         )
     )
@@ -1585,7 +2478,9 @@ def test_public_group_name_none_normalized_and_inplace_forwarded(monkeypatch):
         return FakeRef()
 
     monkeypatch.setattr(core_mod, "actor_ref", fake_actor_ref)
-    monkeypatch.setattr(core_mod, "get_rank_address_via_env", lambda *a, **k: "tcp://x:1")
+    monkeypatch.setattr(
+        core_mod, "get_rank_address_via_env", lambda *a, **k: "tcp://x:1"
+    )
     send = np.arange(4, dtype=np.int32)
     recv = np.zeros(4, dtype=np.int32)
     asyncio.run(core_mod.reduce(send, recv, group_name=None))
@@ -1596,10 +2491,16 @@ def test_public_group_name_none_normalized_and_inplace_forwarded(monkeypatch):
     asyncio.run(core_mod.reduce_scatter(send, recv, [2, 2]))
     assert calls[-1][0] == "reduce_scatter"
     assert calls[-1][2]["inplace"] is False and calls[-1][2]["pg_name"] == "default"
-    asyncio.run(core_mod.reduce_scatter(send, recv, [2, 2], CollectiveReduceOp.SUM, None, None, inplace=True))
+    asyncio.run(
+        core_mod.reduce_scatter(
+            send, recv, [2, 2], CollectiveReduceOp.SUM, None, None, inplace=True
+        )
+    )
     assert calls[-1][2]["inplace"] is True
     with pytest.raises(TypeError, match="group_name"):
-        asyncio.run(core_mod.reduce_scatter(send, recv, [2, 2], group_name=bytearray(1)))
+        asyncio.run(
+            core_mod.reduce_scatter(send, recv, [2, 2], group_name=bytearray(1))
+        )
 
 
 def test_enums_exported_from_package():

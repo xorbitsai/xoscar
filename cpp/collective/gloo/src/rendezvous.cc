@@ -14,8 +14,8 @@ limitations under the License. */
 
 #include "tcp_store.hpp"
 
-#include <config.h>
 #include <cmath>
+#include <config.h>
 #include <gloo/rendezvous/context.h>
 #include <gloo/rendezvous/file_store.h>
 #include <gloo/rendezvous/hash_store.h>
@@ -167,15 +167,16 @@ void def_rendezvous_module(pybind11::module &m) {
              "RuntimeError containing 'timed out' (mapped to "
              "StoreTimeoutError by session); a stalled CHECK is bounded and "
              "never returns success after the deadline.")
-        .def("wait",
-             pybind11::overload_cast<const std::vector<std::string> &,
-                                     const std::chrono::milliseconds &>(
-                 &TCPStore::wait),
-             pybind11::call_guard<pybind11::gil_scoped_release>(),
-             "Block until all keys exist. timeout is ONE total deadline for the "
-             "whole call, including waiting for the activeOpLock_ and every "
-             "CHECK poll. Releases the GIL. Raises RuntimeError containing "
-             "'timed out' on expiry.")
+        .def(
+            "wait",
+            pybind11::overload_cast<const std::vector<std::string> &,
+                                    const std::chrono::milliseconds &>(
+                &TCPStore::wait),
+            pybind11::call_guard<pybind11::gil_scoped_release>(),
+            "Block until all keys exist. timeout is ONE total deadline for the "
+            "whole call, including waiting for the activeOpLock_ and every "
+            "CHECK poll. Releases the GIL. Raises RuntimeError containing "
+            "'timed out' on expiry.")
         // Existence query: returns True iff every key is currently present.
         // CHECK is synchronous and never registers a server-side waiter, so it
         // is safe to poll after a timed-out wait. The optional timeout bounds
@@ -188,8 +189,7 @@ void def_rendezvous_module(pybind11::module &m) {
             [](TCPStore &self,
                const std::vector<std::string> &keys,
                const pybind11::object &timeout) {
-                const auto bound
-                    = parse_timeout_ms(timeout, "TCPStore.check");
+                const auto bound = parse_timeout_ms(timeout, "TCPStore.check");
                 pybind11::gil_scoped_release release;
                 if (!bound) {
                     return self.check(keys);
@@ -208,15 +208,18 @@ void def_rendezvous_module(pybind11::module &m) {
             "lowercase 'timed out') and resets the connection; a lock-wait "
             "expiry does not touch the other thread's connection.")
         // Legacy list-of-char write. Like before it holds the GIL for the whole
-        // call; it now accepts an optional total deadline (timeout_ms: int/float
-        // milliseconds or datetime.timedelta; None => the bounded default
-        // min(store timeout, 1000 ms)). A lock-wait expiry never touches
-        // another thread's connection; a write deadline expiry drops the
-        // (possibly partial) connection and raises a non-timeout RuntimeError.
+        // call; it now accepts an optional total deadline (timeout_ms:
+        // int/float milliseconds or datetime.timedelta; None => the bounded
+        // default min(store timeout, 1000 ms)). A lock-wait expiry never
+        // touches another thread's connection; a write deadline expiry drops
+        // the (possibly partial) connection and raises a non-timeout
+        // RuntimeError.
         .def(
             "set",
-            [](TCPStore &self, const std::string &key,
-               const std::vector<char> &data, const pybind11::object &timeout) {
+            [](TCPStore &self,
+               const std::string &key,
+               const std::vector<char> &data,
+               const pybind11::object &timeout) {
                 const auto bound = parse_timeout_ms(timeout, "TCPStore.set");
                 if (bound) {
                     self.set(key, data, *bound);
@@ -315,8 +318,7 @@ void def_rendezvous_module(pybind11::module &m) {
                     value = bound ? self.getTCP(key, *bound) : self.getTCP(key);
                 }
                 return pybind11::bytes(
-                    reinterpret_cast<const char *>(value.data()),
-                    value.size());
+                    reinterpret_cast<const char *>(value.data()), value.size());
             },
             pybind11::arg("key"),
             pybind11::arg("timeout_ms") = pybind11::none(),
@@ -337,7 +339,8 @@ void def_rendezvous_module(pybind11::module &m) {
         // the fresh clean connection replaces the main one.
         .def(
             "get_recovered",
-            [](TCPStore &self, const std::string &key,
+            [](TCPStore &self,
+               const std::string &key,
                const pybind11::object &timeout) {
                 const auto bound
                     = parse_timeout_ms(timeout, "TCPStore.get_recovered");
@@ -348,8 +351,7 @@ void def_rendezvous_module(pybind11::module &m) {
                                   : self.getRecovered(key);
                 }
                 return pybind11::bytes(
-                    reinterpret_cast<const char *>(value.data()),
-                    value.size());
+                    reinterpret_cast<const char *>(value.data()), value.size());
             },
             pybind11::arg("key"),
             pybind11::arg("timeout_ms") = pybind11::none(),
@@ -375,7 +377,8 @@ void def_rendezvous_module(pybind11::module &m) {
             "'timed out').")
         .def(
             "delete_key",
-            [](TCPStore &self, const std::string &key,
+            [](TCPStore &self,
+               const std::string &key,
                const pybind11::object &timeout) {
                 const auto bound
                     = parse_timeout_ms(timeout, "TCPStore.delete_key");
@@ -399,7 +402,8 @@ void def_rendezvous_module(pybind11::module &m) {
         // do not implement it close the connection (non-timeout RuntimeError).
         .def(
             "delete_prefix",
-            [](TCPStore &self, const std::string &prefix,
+            [](TCPStore &self,
+               const std::string &prefix,
                const pybind11::object &timeout) {
                 const auto bound
                     = parse_timeout_ms(timeout, "TCPStore.delete_prefix");
@@ -430,7 +434,8 @@ void def_rendezvous_module(pybind11::module &m) {
         // reset the connection and raise a non-timeout RuntimeError.
         .def(
             "compare_set",
-            [](TCPStore &self, const std::string &key,
+            [](TCPStore &self,
+               const std::string &key,
                const pybind11::object &expected,
                const pybind11::object &desired,
                const pybind11::object &timeout) {
@@ -444,11 +449,11 @@ void def_rendezvous_module(pybind11::module &m) {
                 {
                     pybind11::gil_scoped_release release;
                     if (bound) {
-                        result = self.compareSet(key, expectedBytes,
-                                                 desiredBytes, *bound);
+                        result = self.compareSet(
+                            key, expectedBytes, desiredBytes, *bound);
                     } else {
-                        result = self.compareSet(key, expectedBytes,
-                                                 desiredBytes);
+                        result
+                            = self.compareSet(key, expectedBytes, desiredBytes);
                     }
                 }
                 return pybind11::bytes(
@@ -503,7 +508,7 @@ void def_rendezvous_module(pybind11::module &m) {
     public:
         explicit CustomStore(const pybind11::object &real_store_py_object)
             : real_store_py_object_(
-                  std::make_unique<pybind11::object>(real_store_py_object)) {}
+                std::make_unique<pybind11::object>(real_store_py_object)) {}
 
         CustomStore(const CustomStore &) = delete;
         CustomStore &operator=(const CustomStore &) = delete;
@@ -521,7 +526,7 @@ void def_rendezvous_module(pybind11::module &m) {
             if (!Py_IsInitialized()) {
                 // The interpreter is already gone; a DECREF would be invalid.
                 // Leaking one reference is the only safe option here.
-                (void)real_store_py_object_.release();
+                (void) real_store_py_object_.release();
                 return;
             }
             pybind11::gil_scoped_acquire acquire;

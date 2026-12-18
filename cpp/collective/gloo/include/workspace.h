@@ -44,12 +44,12 @@ namespace xoscar {
 class Workspace : public std::enable_shared_from_this<Workspace> {
     struct Buffer;
 
- public:
+public:
     static constexpr size_t kDefaultMaxRetainBytes = 64ULL * 1024 * 1024;
     static constexpr size_t kDefaultMaxBuffers = 4;
 
     class Lease {
-     public:
+    public:
         Lease() noexcept = default;
         Lease(Lease &&other) noexcept;
         Lease &operator=(Lease &&other) noexcept;
@@ -62,7 +62,7 @@ class Workspace : public std::enable_shared_from_this<Workspace> {
         bool empty() const noexcept { return data_ == nullptr; }
         void reset() noexcept;
 
-     private:
+    private:
         friend class Workspace;
         Lease(std::shared_ptr<Workspace> owner, Buffer *buffer) noexcept;
 
@@ -94,7 +94,7 @@ class Workspace : public std::enable_shared_from_this<Workspace> {
     size_t max_retain_bytes() const noexcept { return max_retain_bytes_; }
     size_t max_buffers() const noexcept { return max_buffers_; }
 
- private:
+private:
     // Buffer is defined in workspace.cc (declared above so Lease can refer to
     // it without exposing its layout in the header).
     // Return a leased buffer to the pool (or drop it), under `mutex_`.

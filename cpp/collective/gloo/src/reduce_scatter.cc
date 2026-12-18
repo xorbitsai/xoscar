@@ -13,11 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License. */
 
 #include <collective.h>
+#include <cstring>
 #include <gloo/algorithm.h>
 #include <gloo/reduce.h>
 #include <gloo/reduce_scatter.h>
-
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
@@ -33,8 +32,8 @@ namespace {
 // `if constexpr` keeps those kernels out of the floating-point instantiations
 // and produces a clear error for floating dtypes and UNUSED.
 template <typename T>
-const gloo::ReductionFunction<T> *getReductionFunction(
-    ReduceOp reduceop, const char *dtype_name) {
+const gloo::ReductionFunction<T> *getReductionFunction(ReduceOp reduceop,
+                                                       const char *dtype_name) {
     switch (reduceop) {
         case ReduceOp::SUM:
             return gloo::ReductionFunction<T>::sum;
@@ -126,8 +125,7 @@ void reduce_scatter(const std::shared_ptr<gloo::Context> &context,
                 "reduce_scatter: inplace recv offset overflows intptr_t");
         }
         const intptr_t expected
-            = sendbuf
-              + static_cast<intptr_t>(offset_elements * sizeof(T));
+            = sendbuf + static_cast<intptr_t>(offset_elements * sizeof(T));
         if (recvbuf != expected) {
             throw std::invalid_argument(
                 "reduce_scatter: inplace=True requires recvbuf == sendbuf + "
@@ -152,7 +150,8 @@ void reduce_scatter(const std::shared_ptr<gloo::Context> &context,
             context, dataPtrs, static_cast<int>(size), recvElems, fn);
         algorithm.run();
         if (recv_count > 0 && recvbuf != sendbuf) {
-            std::memmove(reinterpret_cast<T *>(recvbuf), input_ptr,
+            std::memmove(reinterpret_cast<T *>(recvbuf),
+                         input_ptr,
                          recv_count * sizeof(T));
         }
         return;
@@ -186,8 +185,7 @@ void reduce_scatter(const std::shared_ptr<gloo::Context> &context,
         context, dataPtrs, static_cast<int>(size), recvElems, fn);
     algorithm.run();
 
-    std::memcpy(reinterpret_cast<T *>(recvbuf), work,
-                recv_count * sizeof(T));
+    std::memcpy(reinterpret_cast<T *>(recvbuf), work, recv_count * sizeof(T));
     // `lease` (or `owned`) is released here.
 }
 
@@ -208,24 +206,24 @@ void reduce_scatter_wrapper(const std::shared_ptr<gloo::Context> &context,
     if (recvElems.size() != world) {
         throw std::invalid_argument(
             "reduce_scatter: recvElems must have one entry per group rank "
-            "(expected " + std::to_string(world) + ", got "
+            "(expected "
+            + std::to_string(world) + ", got "
             + std::to_string(recvElems.size()) + ")");
     }
     uint64_t total = 0;
     for (size_t i = 0; i < recvElems.size(); ++i) {
         if (recvElems[i] < 0) {
-            throw std::invalid_argument(
-                "reduce_scatter: recvElems[" + std::to_string(i)
-                + "] must be non-negative, got "
-                + std::to_string(recvElems[i]));
+            throw std::invalid_argument("reduce_scatter: recvElems["
+                                        + std::to_string(i)
+                                        + "] must be non-negative, got "
+                                        + std::to_string(recvElems[i]));
         }
         total += static_cast<uint64_t>(recvElems[i]);
     }
     if (total != static_cast<uint64_t>(size)) {
         throw std::invalid_argument(
             "reduce_scatter: sum(recvElems) must equal size; got sum="
-            + std::to_string(total) + ", size="
-            + std::to_string(size));
+            + std::to_string(total) + ", size=" + std::to_string(size));
     }
     dispatchDataType(datatype, [&](auto type_tag) {
         using T = decltype(type_tag);
@@ -239,14 +237,20 @@ void reduce_scatter_wrapper(const std::shared_ptr<gloo::Context> &context,
         // rounding Gloo performs internally (`chunkSize_ * sizeof(T)` and the
         // `recvBuf_` length) is described in collective.h and never exceeds
         // the `bytes_` limit found here.
-        detail::validateReduceScatterLimits(size, sizeof(T), dtype_name,
-                                            "reduce_scatter");
+        detail::validateReduceScatterLimits(
+            size, sizeof(T), dtype_name, "reduce_scatter");
         // Validate the reduce op and build the function before borrowing any
         // workspace memory or entering Gloo.
         const gloo::ReductionFunction<T> *fn
             = getReductionFunction<T>(reduceop, dtype_name);
-        reduce_scatter<T>(context, sendbuf, recvbuf, size, recvElems, fn,
-                          workspace.get(), inplace);
+        reduce_scatter<T>(context,
+                          sendbuf,
+                          recvbuf,
+                          size,
+                          recvElems,
+                          fn,
+                          workspace.get(),
+                          inplace);
     });
 }
 

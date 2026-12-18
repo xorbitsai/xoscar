@@ -51,6 +51,7 @@ def _prepare(operation, rank, context):
     int32 = gloo_type("glooInt32")
 
     if operation == "barrier":
+
         def run():
             xp.barrier(context, 41)
 
@@ -116,9 +117,7 @@ def _prepare(operation, rank, context):
         expected = np.array([1, 2, 3, 4, 2, 4, 6, 8], dtype=np.int32)
 
         def run():
-            xp.allgather(
-                context, send.ctypes.data, recv.ctypes.data, 4, int32, 23
-            )
+            xp.allgather(context, send.ctypes.data, recv.ctypes.data, 4, int32, 23)
 
         def verify():
             np.testing.assert_array_equal(recv, expected)
@@ -198,9 +197,7 @@ def _prepare(operation, rank, context):
                     26,
                 )
             else:
-                xp.scatter(
-                    context, None, recv.ctypes.data, 4, int32, root, 26
-                )
+                xp.scatter(context, None, recv.ctypes.data, 4, int32, root, 26)
 
         def verify():
             np.testing.assert_array_equal(recv, slices[rank])
@@ -238,9 +235,7 @@ def _prepare(operation, rank, context):
         recv = np.zeros(8, dtype=np.int32)
 
         def run():
-            xp.all_to_all(
-                context, send.ctypes.data, recv.ctypes.data, 8, int32, 28
-            )
+            xp.all_to_all(context, send.ctypes.data, recv.ctypes.data, 8, int32, 28)
 
         def verify():
             np.testing.assert_array_equal(recv, expected)

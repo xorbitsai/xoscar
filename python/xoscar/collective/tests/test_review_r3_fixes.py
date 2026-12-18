@@ -24,22 +24,12 @@ import json
 import threading
 import time
 
-import numpy as np
 import pytest
 
-from ..process_group import ProcessGroup
-from ..session import (
-    CollectiveSession,
-    StoreTimeoutError,
-    store_check,
-    store_get_bytes,
-)
+from ..session import CollectiveSession, StoreTimeoutError, store_check
 from ._helpers import find_free_port
 from ._nccl_mock import FakeStore
-from .test_nccl_mock import (
-    make_cluster,
-    member_fingerprint,
-)
+from .test_nccl_mock import make_cluster, member_fingerprint
 from .test_review_r2_fixes import _run_capture
 
 
@@ -118,9 +108,9 @@ def test_s01_coordinator_pause_before_commit_aborts_for_everyone():
         assert env.session._control_failure is None
     nonce = ranks[0].session.nonce
     fp = member_fingerprint((0, 1))
-    token = bytes(
-        store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]
-    ).decode("ascii")
+    token = bytes(store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]).decode(
+        "ascii"
+    )
     decision = json.loads(
         store.data[f"xoscar/{nonce}/nccl/{fp}/t{token}/decision"].decode("utf-8")
     )
@@ -718,9 +708,9 @@ def test_s01_lost_commit_response_after_apply_all_members_enter():
     assert all(len(env.recorder.of("nccl_init")) == 1 for env in ranks)
     nonce = ranks[0].session.nonce
     fp = member_fingerprint((0, 1))
-    token = bytes(
-        store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]
-    ).decode("ascii")
+    token = bytes(store.data[f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"]).decode(
+        "ascii"
+    )
     decision = json.loads(
         store.data[f"xoscar/{nonce}/nccl/{fp}/t{token}/decision"].decode("utf-8")
     )

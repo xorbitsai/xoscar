@@ -38,12 +38,7 @@ from ..common import (
     RENDEZVOUS_MASTER_IP_ENV_KEY,
     RENDEZVOUS_MASTER_PORT_ENV_KEY,
 )
-from ..core import (
-    RankActor,
-    destroy_process_group,
-    init_process_group,
-    new_group,
-)
+from ..core import RankActor, destroy_process_group, init_process_group, new_group
 from ..process_group import ProcessGroup, ProcessGroupGloo, ProcessGroupNCCL
 from ._nccl_mock import free_tcp_port
 
@@ -217,12 +212,12 @@ async def _make_workers(ctx, addrs, world):
 
 def _assert_all_raise(results, exc_type, match=None):
     for i, result in enumerate(results):
-        assert isinstance(result, BaseException), (
-            f"rank {i}: expected {exc_type.__name__}, got result {result!r}"
-        )
-        assert isinstance(result, exc_type), (
-            f"rank {i}: expected {exc_type.__name__}, got {type(result).__name__}: {result}"
-        )
+        assert isinstance(
+            result, BaseException
+        ), f"rank {i}: expected {exc_type.__name__}, got result {result!r}"
+        assert isinstance(
+            result, exc_type
+        ), f"rank {i}: expected {exc_type.__name__}, got {type(result).__name__}: {result}"
         if match is not None:
             assert match in str(result), f"rank {i}: {match!r} not in {str(result)!r}"
 
@@ -241,10 +236,17 @@ async def test_lifecycle_groups_destroy_reinit_same_and_new_port():
         ctx = get_context()
         workers = await _make_workers(ctx, addrs, 3)
 
-        assert await asyncio.gather(*[w.init(port=port1, timeout=20) for w in workers]) == ["ok"] * 3
+        assert (
+            await asyncio.gather(*[w.init(port=port1, timeout=20) for w in workers])
+            == ["ok"] * 3
+        )
 
         # default group: sum(rank+1) = 1+2+3 = 6
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
         infos = await asyncio.gather(*[w.pg_info("default") for w in workers])
         for r, info in enumerate(infos):
             assert info["type"] == "ProcessGroupGloo"
@@ -261,7 +263,9 @@ async def test_lifecycle_groups_destroy_reinit_same_and_new_port():
         assert [d["rank"] for d in sub_info] == [0, 1]
         assert [d["world_size"] for d in sub_info] == [2, 2]
         assert [d["global_ranks"] for d in sub_info] == [[0, 1], [0, 1]]
-        assert await asyncio.gather(*[w.allreduce_group(sub_name) for w in workers[:2]]) == [3, 3]
+        assert await asyncio.gather(
+            *[w.allreduce_group(sub_name) for w in workers[:2]]
+        ) == [3, 3]
 
         # non-prefix subgroup [1, 2]: group rank 0 is global rank 1 (T05)
         names12 = await asyncio.gather(*[w.new_group([1, 2]) for w in workers])
@@ -270,20 +274,43 @@ async def test_lifecycle_groups_destroy_reinit_same_and_new_port():
         info12 = await asyncio.gather(*[w.pg_info(name12) for w in workers[1:]])
         assert [d["rank"] for d in info12] == [0, 1]
         assert [d["global_ranks"] for d in info12] == [[1, 2], [1, 2]]
-        assert await asyncio.gather(*[w.allreduce_group(name12) for w in workers[1:]]) == [5, 5]
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
+        assert await asyncio.gather(
+            *[w.allreduce_group(name12) for w in workers[1:]]
+        ) == [5, 5]
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
 
         # repeating the same live member set returns the same handle; full set -> default
         again = await asyncio.gather(*[w.new_group([1, 2]) for w in workers])
         assert again == [None, name12, name12]
-        assert await asyncio.gather(*[w.new_group([2, 0, 1]) for w in workers]) == ["default"] * 3
+        assert (
+            await asyncio.gather(*[w.new_group([2, 0, 1]) for w in workers])
+            == ["default"] * 3
+        )
 
         # destroy subgroup [1, 2] only; non-member returns False
-        assert await asyncio.gather(*[w.teardown(name12) for w in workers]) == [False, True, True]
-        assert await asyncio.gather(*[w.teardown(name12) for w in workers]) == [False, False, False]
+        assert await asyncio.gather(*[w.teardown(name12) for w in workers]) == [
+            False,
+            True,
+            True,
+        ]
+        assert await asyncio.gather(*[w.teardown(name12) for w in workers]) == [
+            False,
+            False,
+            False,
+        ]
         # default group and the other subgroup keep working
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
-        assert await asyncio.gather(*[w.allreduce_group(sub_name) for w in workers[:2]]) == [3, 3]
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
+        assert await asyncio.gather(
+            *[w.allreduce_group(sub_name) for w in workers[:2]]
+        ) == [3, 3]
         # destroyed group is unknown -> ValueError (not KeyError)
         _assert_all_raise(
             await asyncio.gather(
@@ -293,14 +320,35 @@ async def test_lifecycle_groups_destroy_reinit_same_and_new_port():
             "unknown process group",
         )
         # destroy the other subgroup
-        assert await asyncio.gather(*[w.teardown(sub_name) for w in workers]) == [True, True, False]
-        assert await asyncio.gather(*[w.group_names() for w in workers]) == [["default"]] * 3
+        assert await asyncio.gather(*[w.teardown(sub_name) for w in workers]) == [
+            True,
+            True,
+            False,
+        ]
+        assert (
+            await asyncio.gather(*[w.group_names() for w in workers])
+            == [["default"]] * 3
+        )
 
         # full destroy (group_name=None -> default); idempotent
-        assert await asyncio.gather(*[w.teardown() for w in workers]) == [True, True, True]
-        assert await asyncio.gather(*[w.teardown() for w in workers]) == [False, False, False]
-        assert await asyncio.gather(*[w.teardown("default") for w in workers]) == [False, False, False]
-        assert await asyncio.gather(*[w.is_initialized() for w in workers]) == [False] * 3
+        assert await asyncio.gather(*[w.teardown() for w in workers]) == [
+            True,
+            True,
+            True,
+        ]
+        assert await asyncio.gather(*[w.teardown() for w in workers]) == [
+            False,
+            False,
+            False,
+        ]
+        assert await asyncio.gather(*[w.teardown("default") for w in workers]) == [
+            False,
+            False,
+            False,
+        ]
+        assert (
+            await asyncio.gather(*[w.is_initialized() for w in workers]) == [False] * 3
+        )
 
         # after full destroy: collectives/new_group raise RuntimeError (clear, not AttributeError)
         _assert_all_raise(
@@ -317,20 +365,41 @@ async def test_lifecycle_groups_destroy_reinit_same_and_new_port():
         )
 
         # re-init on the SAME port
-        assert await asyncio.gather(*[w.init(port=port1, timeout=20) for w in workers]) == ["ok"] * 3
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
+        assert (
+            await asyncio.gather(*[w.init(port=port1, timeout=20) for w in workers])
+            == ["ok"] * 3
+        )
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True] * 3
 
         # re-init on a DIFFERENT port (env port changed)
-        assert await asyncio.gather(*[w.init(port=port2, timeout=20) for w in workers]) == ["ok"] * 3
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
+        assert (
+            await asyncio.gather(*[w.init(port=port2, timeout=20) for w in workers])
+            == ["ok"] * 3
+        )
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True] * 3
 
         # re-init with pg_options.master_port overriding the (still port2) env
-        assert await asyncio.gather(
-            *[w.init(port=port1, timeout=20, via_options=True) for w in workers]
-        ) == ["ok"] * 3
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
+        assert (
+            await asyncio.gather(
+                *[w.init(port=port1, timeout=20, via_options=True) for w in workers]
+            )
+            == ["ok"] * 3
+        )
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True] * 3
 
 
@@ -400,7 +469,9 @@ async def test_lifecycle_env_absent_is_removed_after_full_destroy():
             assert snap["rank_address"] is None  # removed because it was absent before
             assert snap["master_ip"] == "127.0.0.1" and snap["master_port"] == str(port)
         # can still initialize again with the env absent (address passed explicitly)
-        assert await asyncio.gather(*[w.init(port=port, timeout=20) for w in workers]) == ["ok", "ok"]
+        assert await asyncio.gather(
+            *[w.init(port=port, timeout=20) for w in workers]
+        ) == ["ok", "ok"]
         assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [3, 3]
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True, True]
 
@@ -439,10 +510,15 @@ async def test_lifecycle_init_failure_missing_member_then_retry_same_port():
             assert isinstance(res[0], BaseException), res
 
         # retry with all 3 ranks on the same port must succeed
-        assert await asyncio.gather(
-            *[w.init(port=port, timeout=20) for w in workers]
-        ) == ["ok"] * 3
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
+        assert (
+            await asyncio.gather(*[w.init(port=port, timeout=20) for w in workers])
+            == ["ok"] * 3
+        )
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True] * 3
 
 
@@ -474,7 +550,9 @@ async def test_lifecycle_occupied_port_server_failure_then_retry():
             assert elapsed < 20.0, f"occupied-port init failure took {elapsed:.1f}s"
             # rank 0 (server) must report the TCPStore/host-store start failure
             text = str(failed[0]) + " " + str(getattr(failed[0], "__cause__", ""))
-            assert "TCPStore" in text or "host store" in text or "failed to create" in text, text
+            assert (
+                "TCPStore" in text or "host store" in text or "failed to create" in text
+            ), text
             for w in workers:
                 assert (await w.env_snapshot())["rank_address"] is None
     finally:
@@ -502,25 +580,40 @@ async def test_lifecycle_subgroup_missing_member_times_out_bounded_and_default_s
         ctx = get_context()
         workers = await _make_workers(ctx, addrs, 3)
         await asyncio.gather(*[w.init(port=port, timeout=3.0) for w in workers])
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
 
         # Only rank 0 calls new_group([0, 2]); rank 2 never participates.
         # connectFullMesh must time out (bounded by the session timeout) and fail
         # loudly instead of hanging forever; the failed group is not registered.
         start = time.monotonic()
-        results = await asyncio.gather(workers[0].new_group([0, 2]), return_exceptions=True)
+        results = await asyncio.gather(
+            workers[0].new_group([0, 2]), return_exceptions=True
+        )
         elapsed = time.monotonic() - start
         assert isinstance(results[0], BaseException), results
-        assert elapsed < 45.0, f"missing-member subgroup timed out only after {elapsed:.1f}s"
+        assert (
+            elapsed < 45.0
+        ), f"missing-member subgroup timed out only after {elapsed:.1f}s"
         assert await workers[0].group_names() == ["default"]
 
         # default group still works after the failed subgroup attempt
-        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [6, 6, 6]
+        assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+            6,
+            6,
+            6,
+        ]
         # a fresh subgroup with all its members participating still works
         names = await asyncio.gather(*[w.new_group([0, 1]) for w in workers])
         sub = names[0]
         assert sub is not None and names[1] == sub and names[2] is None
-        assert await asyncio.gather(*[w.allreduce_group(sub) for w in workers[:2]]) == [3, 3]
+        assert await asyncio.gather(*[w.allreduce_group(sub) for w in workers[:2]]) == [
+            3,
+            3,
+        ]
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True] * 3
 
 
@@ -549,11 +642,15 @@ async def test_lifecycle_rank_actor_destroy_and_recreate():
             assert snap["master_ip"] == "127.0.0.1" and snap["master_port"] == str(port)
 
         # env absent again: public calls from the worker fail clearly (RuntimeError)
-        res = await asyncio.gather(*[w.allreduce_group() for w in workers], return_exceptions=True)
+        res = await asyncio.gather(
+            *[w.allreduce_group() for w in workers], return_exceptions=True
+        )
         _assert_all_raise(res, RuntimeError)
 
         # recreate the RankActors through init_process_group (fresh actors + fresh session)
-        assert await asyncio.gather(*[w.init(port=port, timeout=20) for w in workers]) == ["ok", "ok"]
+        assert await asyncio.gather(
+            *[w.init(port=port, timeout=20) for w in workers]
+        ) == ["ok", "ok"]
         assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [3, 3]
         await asyncio.gather(*[w.new_group([0, 1]) for w in workers])
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True, True]
@@ -579,11 +676,25 @@ async def test_lifecycle_repeated_cycles_resource_accounting():
         baseline = await asyncio.gather(*[w.stats() for w in workers])
         history = []
         for cycle in range(4):
-            assert await asyncio.gather(*[w.init(port=port, timeout=20) for w in workers]) == ["ok", "ok"]
-            assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [3, 3]
-            assert await asyncio.gather(*[w.new_group([0, 1]) for w in workers]) == ["default", "default"]
-            assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [3, 3]
-            assert await asyncio.gather(*[w.teardown() for w in workers]) == [True, True]
+            assert await asyncio.gather(
+                *[w.init(port=port, timeout=20) for w in workers]
+            ) == ["ok", "ok"]
+            assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+                3,
+                3,
+            ]
+            assert await asyncio.gather(*[w.new_group([0, 1]) for w in workers]) == [
+                "default",
+                "default",
+            ]
+            assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+                3,
+                3,
+            ]
+            assert await asyncio.gather(*[w.teardown() for w in workers]) == [
+                True,
+                True,
+            ]
             history.append(await asyncio.gather(*[w.stats() for w in workers]))
 
         for rank_i in range(2):
@@ -611,7 +722,9 @@ async def test_lifecycle_repeated_cycles_resource_accounting():
             probe.close()
 
         # and a final cycle still works on the same port
-        assert await asyncio.gather(*[w.init(port=port, timeout=20) for w in workers]) == ["ok", "ok"]
+        assert await asyncio.gather(
+            *[w.init(port=port, timeout=20) for w in workers]
+        ) == ["ok", "ok"]
         assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [3, 3]
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True, True]
 
@@ -686,15 +799,20 @@ async def test_group_api_argument_policy_and_unknown_groups():
             "stream",
         )
         # unknown subgroup destroy is an idempotent no-op (False); non-str -> TypeError
-        assert await asyncio.gather(*[w.teardown("unknown-group") for w in workers]) == [False, False]
+        assert await asyncio.gather(
+            *[w.teardown("unknown-group") for w in workers]
+        ) == [False, False]
         _assert_all_raise(
-            await asyncio.gather(*[w.teardown(123) for w in workers], return_exceptions=True),
+            await asyncio.gather(
+                *[w.teardown(123) for w in workers], return_exceptions=True
+            ),
             TypeError,
         )
         # double init while active raises a clear RuntimeError
         _assert_all_raise(
             await asyncio.gather(
-                *[w.init(port=port, timeout=20) for w in workers], return_exceptions=True
+                *[w.init(port=port, timeout=20) for w in workers],
+                return_exceptions=True,
             ),
             RuntimeError,
             "already initialized",
@@ -705,7 +823,9 @@ async def test_group_api_argument_policy_and_unknown_groups():
 
 
 @pytest.mark.asyncio
-async def test_destroy_process_group_without_env_raises_clear_runtime_error(monkeypatch):
+async def test_destroy_process_group_without_env_raises_clear_runtime_error(
+    monkeypatch,
+):
     monkeypatch.delenv(RANK_ADDRESS_ENV_KEY, raising=False)
     with pytest.raises(RuntimeError, match="Collective-related functions"):
         await destroy_process_group()

@@ -27,8 +27,7 @@ void gather(const std::shared_ptr<gloo::Context> &context,
             int root,
             uint32_t tag) {
     const size_t total = detail::checkedMul(
-        size, static_cast<size_t>(context->size),
-        "gather: size * group size");
+        size, static_cast<size_t>(context->size), "gather: size * group size");
     detail::checkedElementBytes(total, sizeof(T), "gather");
     if (size == 0) {
         return;

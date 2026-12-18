@@ -46,7 +46,7 @@ Conventions
 import numbers
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, overload
 
 import numpy as np
 
@@ -117,6 +117,7 @@ def _canonical_supported_dtype(dt: np.dtype) -> Optional[np.dtype]:
     if dt.type in (np.float16, np.float32, np.float64):
         return np.dtype(dt.type)
     return None
+
 
 _NCCL_REDUCE_OPS = frozenset(
     {
@@ -192,9 +193,7 @@ def _check_context(
     device_id: Optional[int] = None,
 ) -> Tuple[int, int]:
     _check_backend(backend, op)
-    if isinstance(world_size, bool) or not isinstance(
-        world_size, numbers.Integral
-    ):
+    if isinstance(world_size, bool) or not isinstance(world_size, numbers.Integral):
         raise ValueError(
             f"{op}: invalid group world_size {world_size!r}; expected an integer >= 1"
         )
@@ -504,13 +503,11 @@ def _validate_device_buffer(
             contiguous = True
         else:
             contiguous = all(
-                interface_strides[i] == expected_strides[i]
-                for i in spanning_dims
+                interface_strides[i] == expected_strides[i] for i in spanning_dims
             )
         if contiguous and attr_strides_t is not None:
             contiguous = all(
-                attr_strides_t[i] == expected_strides[i]
-                for i in spanning_dims
+                attr_strides_t[i] == expected_strides[i] for i in spanning_dims
             )
         # Object attributes and interface strides must agree for every
         # element-spanning dimension; differences on length <= 1 dimensions
@@ -650,6 +647,45 @@ def _describe_value(data: Any) -> str:
             f"dtype={getattr(data, 'dtype', '?')}, device={_array_device_id(data)})"
         )
     return f"{type(data).__name__} ({_short_repr(data)})"
+
+
+@overload
+def resolve_buffer(
+    data: Any,
+    *,
+    op: str,
+    name: str,
+    backend: str,
+    writable: bool = False,
+    allow_none: Literal[False] = False,
+    device_id: Optional[int] = None,
+) -> BufferInfo: ...
+
+
+@overload
+def resolve_buffer(
+    data: Optional[Any],
+    *,
+    op: str,
+    name: str,
+    backend: str,
+    writable: bool = False,
+    allow_none: Literal[True],
+    device_id: Optional[int] = None,
+) -> Optional[BufferInfo]: ...
+
+
+@overload
+def resolve_buffer(
+    data: Any,
+    *,
+    op: str,
+    name: str,
+    backend: str,
+    writable: bool = False,
+    allow_none: bool = ...,
+    device_id: Optional[int] = None,
+) -> Optional[BufferInfo]: ...
 
 
 def resolve_buffer(
@@ -964,9 +1000,7 @@ def validate_algorithm(
 
 def validate_root(root: Any, world_size: int, *, op: str) -> int:
     """Validate a group-local root rank and return it as a plain int."""
-    if isinstance(world_size, bool) or not isinstance(
-        world_size, numbers.Integral
-    ):
+    if isinstance(world_size, bool) or not isinstance(world_size, numbers.Integral):
         raise ValueError(
             f"{op}: invalid group world_size {world_size!r}; expected an integer >= 1"
         )
@@ -1068,11 +1102,7 @@ def validate_stream(
         # process group enters its own device context around every operation,
         # so such streams are valid for the group device.  Only a concrete
         # stream that is bound to a *different* device is rejected (F04).
-        if (
-            actual is not None
-            and int(actual) != -1
-            and int(actual) != int(device_id)
-        ):
+        if actual is not None and int(actual) != -1 and int(actual) != int(device_id):
             raise ValueError(
                 f"{op}: argument 'stream' is on device {actual}, but the process "
                 f"group is bound to device {int(device_id)}; expected a stream on "
@@ -1152,8 +1182,7 @@ def check_no_overlap(
     raise ValueError(
         f"{op}: arguments '{a_name}' and '{b_name}' overlap partially (byte "
         f"ranges [{a_start}, {a_end}) and [{b_start}, {b_end})); expected "
-        f"disjoint buffers"
-        + (" or the exact same range" if allow_exact else "")
+        f"disjoint buffers" + (" or the exact same range" if allow_exact else "")
     )
 
 
@@ -1201,9 +1230,7 @@ def _check_size(
         )
 
 
-def _normalize_counts(
-    counts: Any, *, world_size: int, op: str
-) -> Tuple[int, ...]:
+def _normalize_counts(counts: Any, *, world_size: int, op: str) -> Tuple[int, ...]:
     if counts is None or isinstance(counts, (str, bytes, bytearray, memoryview)):
         raise TypeError(
             f"{op}: argument 'counts' must be a sequence of {world_size} "
@@ -1223,7 +1250,7 @@ def _normalize_counts(
             f"{op}: argument 'counts' must have length world_size = "
             f"{world_size}; got length {len(raw)} ({_short_repr(raw)})"
         )
-    result = []
+    result: List[int] = []
     for i, value in enumerate(raw):
         if isinstance(value, (bool, np.bool_)):
             raise TypeError(
@@ -1316,20 +1343,31 @@ def validate_reduce(
     )
     root = validate_root(root, world_size, op="reduce")
     send_buf = resolve_buffer(
-        send_data, op="reduce", name="send_data", backend=backend,
-        writable=False, device_id=device_id,
+        send_data,
+        op="reduce",
+        name="send_data",
+        backend=backend,
+        writable=False,
+        device_id=device_id,
     )
     reduce_op = validate_reduce_op(op, send_buf.dtype, backend, op="reduce")
     if rank != root:
         # Non-root output is ignored; recv_data may be None/read-only/short.
         return send_buf, None, reduce_op, root
     recv_buf = resolve_buffer(
-        recv_data, op="reduce", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="reduce",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     _check_same_dtype("reduce", send_buf, recv_buf)
     _check_size(
-        "reduce", "recv_data", recv_buf, send_buf.size,
+        "reduce",
+        "recv_data",
+        recv_buf,
+        send_buf.size,
         "send_data size (N)",
     )
     check_no_overlap(send_buf, recv_buf, op="reduce", allow_exact=True)
@@ -1349,22 +1387,36 @@ def validate_allreduce(
 ):
     """Validate ``allreduce``; returns ``(send, recv, reduce_op, algorithm)``."""
     _check_context(
-        "allreduce", backend=backend, rank=rank, world_size=world_size,
+        "allreduce",
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
         device_id=device_id,
     )
     send_buf = resolve_buffer(
-        send_data, op="allreduce", name="send_data", backend=backend,
-        writable=False, device_id=device_id,
+        send_data,
+        op="allreduce",
+        name="send_data",
+        backend=backend,
+        writable=False,
+        device_id=device_id,
     )
     recv_buf = resolve_buffer(
-        recv_data, op="allreduce", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="allreduce",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     reduce_op = validate_reduce_op(op, send_buf.dtype, backend, op="allreduce")
     algorithm = validate_algorithm(algorithm, backend, op="allreduce")
     _check_same_dtype("allreduce", send_buf, recv_buf)
     _check_size(
-        "allreduce", "recv_data", recv_buf, send_buf.size,
+        "allreduce",
+        "recv_data",
+        recv_buf,
+        send_buf.size,
         "send_data size (N)",
     )
     check_no_overlap(send_buf, recv_buf, op="allreduce", allow_exact=True)
@@ -1383,25 +1435,39 @@ def validate_gather(
 ):
     """Validate ``gather``; returns ``(send, recv_or_None, root)``."""
     rank, world_size = _check_context(
-        "gather", backend=backend, rank=rank, world_size=world_size,
+        "gather",
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
         device_id=device_id,
     )
     root = validate_root(root, world_size, op="gather")
     send_buf = resolve_buffer(
-        send_data, op="gather", name="send_data", backend=backend,
-        writable=False, device_id=device_id,
+        send_data,
+        op="gather",
+        name="send_data",
+        backend=backend,
+        writable=False,
+        device_id=device_id,
     )
     if rank != root:
         # Non-root output is ignored; recv_data may be None/read-only/short.
         return send_buf, None, root
     recv_buf = resolve_buffer(
-        recv_data, op="gather", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="gather",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     _check_same_dtype("gather", send_buf, recv_buf)
     expected = world_size * send_buf.size
     _check_size(
-        "gather", "recv_data", recv_buf, expected,
+        "gather",
+        "recv_data",
+        recv_buf,
+        expected,
         f"world_size * send_data.size = {world_size} * {send_buf.size} on root rank {root}",
     )
     check_no_overlap(send_buf, recv_buf, op="gather", allow_exact=False)
@@ -1419,21 +1485,35 @@ def validate_allgather(
 ):
     """Validate ``allgather``; returns ``(send, recv)``."""
     rank, world_size = _check_context(
-        "allgather", backend=backend, rank=rank, world_size=world_size,
+        "allgather",
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
         device_id=device_id,
     )
     send_buf = resolve_buffer(
-        send_data, op="allgather", name="send_data", backend=backend,
-        writable=False, device_id=device_id,
+        send_data,
+        op="allgather",
+        name="send_data",
+        backend=backend,
+        writable=False,
+        device_id=device_id,
     )
     recv_buf = resolve_buffer(
-        recv_data, op="allgather", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="allgather",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     _check_same_dtype("allgather", send_buf, recv_buf)
     expected = world_size * send_buf.size
     _check_size(
-        "allgather", "recv_data", recv_buf, expected,
+        "allgather",
+        "recv_data",
+        recv_buf,
+        expected,
         f"world_size * send_data.size = {world_size} * {send_buf.size}",
     )
     check_no_overlap(send_buf, recv_buf, op="allgather", allow_exact=False)
@@ -1460,13 +1540,20 @@ def validate_scatter(
     ``size == world_size * recv.size``, returned as the same per-peer plan.
     """
     rank, world_size = _check_context(
-        "scatter", backend=backend, rank=rank, world_size=world_size,
+        "scatter",
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
         device_id=device_id,
     )
     root = validate_root(root, world_size, op="scatter")
     recv_buf = resolve_buffer(
-        recv_data, op="scatter", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="scatter",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     if rank != root:
         # Non-root send_data is ignored entirely (None, [], placeholder list).
@@ -1485,19 +1572,30 @@ def validate_scatter(
         for i, item in enumerate(items):
             item_name = f"send_data[{i}]"
             info = resolve_buffer(
-                item, op="scatter", name=item_name, backend=backend,
-                writable=False, device_id=device_id,
+                item,
+                op="scatter",
+                name=item_name,
+                backend=backend,
+                writable=False,
+                device_id=device_id,
             )
             _check_same_dtype(
                 "scatter", recv_buf, info, a_name="recv_data", b_name=item_name
             )
             _check_size(
-                "scatter", item_name, info, n,
+                "scatter",
+                item_name,
+                info,
+                n,
                 "recv_data.size (N, elements per slice)",
             )
             check_no_overlap(
-                info, recv_buf, op="scatter", allow_exact=False,
-                a_name=item_name, b_name="recv_data",
+                info,
+                recv_buf,
+                op="scatter",
+                allow_exact=False,
+                a_name=item_name,
+                b_name="recv_data",
             )
             plan.append(info)
         return tuple(plan), recv_buf, root
@@ -1511,8 +1609,12 @@ def validate_scatter(
                 f"{_describe_value(send_data)}"
             )
         block = resolve_buffer(
-            send_data, op="scatter", name="send_data", backend=backend,
-            writable=False, device_id=device_id,
+            send_data,
+            op="scatter",
+            name="send_data",
+            backend=backend,
+            writable=False,
+            device_id=device_id,
         )
         _check_same_dtype(
             "scatter", recv_buf, block, a_name="recv_data", b_name="send_data"
@@ -1526,7 +1628,10 @@ def validate_scatter(
             )
         expected = world_size * n
         _check_size(
-            "scatter", "send_data", block, expected,
+            "scatter",
+            "send_data",
+            block,
+            expected,
             f"world_size * recv_data.size = {world_size} * {n}",
         )
         check_no_overlap(block, recv_buf, op="scatter", allow_exact=False)
@@ -1642,22 +1747,31 @@ def validate_reduce_scatter(
 ):
     """Validate ``reduce_scatter``; returns ``(send, recv, counts, reduce_op)``."""
     rank, world_size = _check_context(
-        "reduce_scatter", backend=backend, rank=rank, world_size=world_size,
+        "reduce_scatter",
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
         device_id=device_id,
     )
     inplace_flag = validate_inplace(inplace, backend, op="reduce_scatter")
     send_buf = resolve_buffer(
-        send_data, op="reduce_scatter", name="send_data", backend=backend,
-        writable=inplace_flag, device_id=device_id,
+        send_data,
+        op="reduce_scatter",
+        name="send_data",
+        backend=backend,
+        writable=inplace_flag,
+        device_id=device_id,
     )
     recv_buf = resolve_buffer(
-        recv_data, op="reduce_scatter", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="reduce_scatter",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     _check_same_dtype("reduce_scatter", send_buf, recv_buf)
-    reduce_op = validate_reduce_op(
-        op, send_buf.dtype, backend, op="reduce_scatter"
-    )
+    reduce_op = validate_reduce_op(op, send_buf.dtype, backend, op="reduce_scatter")
     normalized = validate_counts(
         counts,
         world_size=world_size,
@@ -1677,9 +1791,7 @@ def validate_reduce_scatter(
                 send_buf.size, send_buf.itemsize, send_buf.dtype
             )
         except ValueError as exc:
-            raise ValueError(
-                f"reduce_scatter: argument 'send_data': {exc}"
-            ) from None
+            raise ValueError(f"reduce_scatter: argument 'send_data': {exc}") from None
     if inplace_flag:
         offset = sum(normalized[:rank]) * send_buf.itemsize
         expected_ptr = send_buf.ptr + offset
@@ -1717,20 +1829,34 @@ def validate_alltoall(
     in peer order 0..P-1.
     """
     rank, world_size = _check_context(
-        "alltoall", backend=backend, rank=rank, world_size=world_size,
+        "alltoall",
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
         device_id=device_id,
     )
     send_buf = resolve_buffer(
-        send_data, op="alltoall", name="send_data", backend=backend,
-        writable=False, device_id=device_id,
+        send_data,
+        op="alltoall",
+        name="send_data",
+        backend=backend,
+        writable=False,
+        device_id=device_id,
     )
     recv_buf = resolve_buffer(
-        recv_data, op="alltoall", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="alltoall",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     _check_same_dtype("alltoall", send_buf, recv_buf)
     _check_size(
-        "alltoall", "recv_data", recv_buf, send_buf.size,
+        "alltoall",
+        "recv_data",
+        recv_buf,
+        send_buf.size,
         "send_data size (N)",
     )
     if send_buf.size % world_size != 0:
@@ -1760,26 +1886,41 @@ def validate_broadcast(
     same dtype and size; the exact same buffer is allowed for root.
     """
     rank, world_size = _check_context(
-        "broadcast", backend=backend, rank=rank, world_size=world_size,
+        "broadcast",
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
         device_id=device_id,
     )
     root = validate_root(root, world_size, op="broadcast")
     recv_buf = resolve_buffer(
-        recv_data, op="broadcast", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="broadcast",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     if rank != root:
         # Non-root send_data is ignored entirely.
         return None, recv_buf, root
     send_buf = resolve_buffer(
-        send_data, op="broadcast", name="send_data", backend=backend,
-        writable=False, allow_none=True, device_id=device_id,
+        send_data,
+        op="broadcast",
+        name="send_data",
+        backend=backend,
+        writable=False,
+        allow_none=True,
+        device_id=device_id,
     )
     if send_buf is None:
         return None, recv_buf, root
     _check_same_dtype("broadcast", send_buf, recv_buf)
     _check_size(
-        "broadcast", "send_data", send_buf, recv_buf.size,
+        "broadcast",
+        "send_data",
+        send_buf,
+        recv_buf.size,
         "recv_data size (N)",
     )
     check_no_overlap(send_buf, recv_buf, op="broadcast", allow_exact=True)
@@ -1805,7 +1946,10 @@ def validate_allgatherv(
     """
     _check_backend(backend, "allgatherv")
     rank, world_size = _check_context(
-        "allgatherv", backend=backend, rank=rank, world_size=world_size,
+        "allgatherv",
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
         device_id=device_id,
     )
     if backend == NCCL:
@@ -1814,12 +1958,20 @@ def validate_allgatherv(
             "has no allgatherv binding"
         )
     send_buf = resolve_buffer(
-        send_data, op="allgatherv", name="send_data", backend=backend,
-        writable=False, device_id=device_id,
+        send_data,
+        op="allgatherv",
+        name="send_data",
+        backend=backend,
+        writable=False,
+        device_id=device_id,
     )
     recv_buf = resolve_buffer(
-        recv_data, op="allgatherv", name="recv_data", backend=backend,
-        writable=True, device_id=device_id,
+        recv_data,
+        op="allgatherv",
+        name="recv_data",
+        backend=backend,
+        writable=True,
+        device_id=device_id,
     )
     _check_same_dtype("allgatherv", send_buf, recv_buf)
     normalized = _normalize_counts(counts, world_size=world_size, op="allgatherv")

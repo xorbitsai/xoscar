@@ -216,9 +216,7 @@ def test_r08_pointer_plus_nbytes_must_fit_signed_64_bit_range():
         (good, overflow, "recv_data"),
     ):
         with pytest.raises(ValueError) as excinfo:
-            collective_utils.validate_allreduce(
-                send, recv, backend="nccl", device_id=0
-            )
+            collective_utils.validate_allreduce(send, recv, backend="nccl", device_id=0)
         message = str(excinfo.value)
         assert "overflow" in message and "pointer" in message
         assert f"'{name}'" in message
@@ -258,9 +256,7 @@ def test_r08_zero_length_null_pointer_is_allowed():
 
     # Zero-length multi-dimensional buffers also have no elements to order.
     z = _device((0, 4), ptr=0)
-    sb, rb, *_ = collective_utils.validate_allreduce(
-        z, z, backend="nccl", device_id=0
-    )
+    sb, rb, *_ = collective_utils.validate_allreduce(z, z, backend="nccl", device_id=0)
     assert sb.size == 0 and sb.shape == (0, 4)
     assert collective_utils.is_noop(sb, rb)
 
@@ -420,9 +416,7 @@ def test_r11_noncontiguous_stride_on_multi_element_dim_rejected():
         )
 
     # The same layout declared through explicit interface strides.
-    bad_cai = _device(
-        (1, 4), ptr=0x1000, cai_strides=(16, 8), attr_strides=(16, 8)
-    )
+    bad_cai = _device((1, 4), ptr=0x1000, cai_strides=(16, 8), attr_strides=(16, 8))
     with pytest.raises(ValueError, match="C-contiguous"):
         collective_utils.validate_allreduce(
             bad_cai, _device((1, 4), ptr=0x2000), backend="nccl", device_id=0
@@ -437,18 +431,14 @@ def test_r11_noncontiguous_stride_on_multi_element_dim_rejected():
 
     # Attr strides disagreeing with explicit interface strides on the
     # length-4 dimension are still rejected.
-    mismatch = _device(
-        (1, 4), ptr=0x1000, cai_strides=(16, 4), attr_strides=(16, 8)
-    )
+    mismatch = _device((1, 4), ptr=0x1000, cai_strides=(16, 4), attr_strides=(16, 8))
     with pytest.raises(ValueError, match="strides"):
         collective_utils.resolve_buffer(
             mismatch, op="allreduce", name="send_data", backend="nccl", device_id=0
         )
 
     # flags.c_contiguous=False still rejects an otherwise C-contiguous layout.
-    flagged = _device(
-        (1, 4), ptr=0x1000, attr_strides=(16, 4), c_contiguous=False
-    )
+    flagged = _device((1, 4), ptr=0x1000, attr_strides=(16, 4), c_contiguous=False)
     with pytest.raises(ValueError, match="C-contiguous"):
         collective_utils.resolve_buffer(
             flagged, op="allreduce", name="send_data", backend="nccl", device_id=0
@@ -511,13 +501,16 @@ def test_r11_zero_dim_and_stride_tuple_length_validation():
     scalar_explicit = _device(
         (), np.float32, ptr=0x1000, cai_strides=(), attr_strides=()
     )
-    assert collective_utils.resolve_buffer(
-        scalar_explicit,
-        op="allreduce",
-        name="send_data",
-        backend="nccl",
-        device_id=0,
-    ).size == 1
+    assert (
+        collective_utils.resolve_buffer(
+            scalar_explicit,
+            op="allreduce",
+            name="send_data",
+            backend="nccl",
+            device_id=0,
+        ).size
+        == 1
+    )
 
     # Stride tuples must still have one entry per dimension.
     wrong_attr = _device((1, 4), ptr=0x1000, attr_strides=(4,))
@@ -529,9 +522,7 @@ def test_r11_zero_dim_and_stride_tuple_length_validation():
             backend="nccl",
             device_id=0,
         )
-    wrong_cai = _device(
-        (1, 4), ptr=0x1000, cai_strides=(4,), attr_strides=(4,)
-    )
+    wrong_cai = _device((1, 4), ptr=0x1000, cai_strides=(4,), attr_strides=(4,))
     with pytest.raises(ValueError, match="match shape"):
         collective_utils.resolve_buffer(
             wrong_cai,

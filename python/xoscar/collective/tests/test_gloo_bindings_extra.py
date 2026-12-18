@@ -218,9 +218,7 @@ def _all_ops_all_dtypes_worker(rank, port):
             dtype=np.float64,
         ).astype(dtype)
         recv = np.zeros(a2a_n, dtype=dtype)
-        xp.all_to_all(
-            context, a2a_send.ctypes.data, recv.ctypes.data, a2a_n, gt, tag
-        )
+        xp.all_to_all(context, a2a_send.ctypes.data, recv.ctypes.data, a2a_n, gt, tag)
         tag += 1
         np.testing.assert_array_equal(recv, a2a_expected)
 
@@ -306,9 +304,7 @@ def test_unknown_datatype_is_rejected_before_gloo():
         calls.append(
             (
                 "reduce_scatter",
-                lambda: xp.reduce_scatter(
-                    ctx, ap, bp, 2, [1, 1], bad, xp.ReduceOp.SUM
-                ),
+                lambda: xp.reduce_scatter(ctx, ap, bp, 2, [1, 1], bad, xp.ReduceOp.SUM),
             )
         )
     for name, call in calls:
@@ -426,18 +422,14 @@ def _allgatherv_counts_worker(rank, port):
     # Legacy equal-count call (counts=None; size is the per-rank count).
     eq_send = np.arange(rank * 10 + 1, rank * 10 + 3, dtype=np.int32)
     eq_recv = np.zeros(6, dtype=np.int32)
-    xp.allgatherv(
-        context, eq_send.ctypes.data, eq_recv.ctypes.data, 2, gt, tag=5
-    )
+    xp.allgatherv(context, eq_send.ctypes.data, eq_recv.ctypes.data, 2, gt, tag=5)
     np.testing.assert_array_equal(
         eq_recv, np.array([1, 2, 11, 12, 21, 22], dtype=np.int32)
     )
 
     # Zero-length legacy call is a local no-op.
     zero_eq = np.full(3, 55, dtype=np.int32)
-    xp.allgatherv(
-        context, dummy.ctypes.data, zero_eq.ctypes.data, 0, gt, tag=6
-    )
+    xp.allgatherv(context, dummy.ctypes.data, zero_eq.ctypes.data, 0, gt, tag=6)
     np.testing.assert_array_equal(zero_eq, np.full(3, 55, dtype=np.int32))
 
     xp.barrier(context, 99)
@@ -457,9 +449,7 @@ def test_allgatherv_validation_errors():
     def call(counts, size=1, datatype=gt):
         xp.allgatherv(ctx, p, p, size, datatype, tag=0, counts=counts)
 
-    with pytest.raises(
-        ValueError, match="counts must have one entry per group rank"
-    ):
+    with pytest.raises(ValueError, match="counts must have one entry per group rank"):
         call([1, 2], size=2)
     with pytest.raises(ValueError, match=r"counts\[1\] must be non-negative"):
         call([1, -1, 2], size=1)
@@ -580,16 +570,17 @@ def test_bitwise_and_unused_errors_are_clear():
             with pytest.raises(RuntimeError, match=pattern):
                 xp.reduce(ctx, fp, fp, 2, gt, op, 0, 0)
             with pytest.raises(RuntimeError, match=pattern):
-                xp.allreduce(
-                    ctx, fp, fp, 2, gt, op, xp.AllreduceAlgorithm.RING, 0
-                )
+                xp.allreduce(ctx, fp, fp, 2, gt, op, xp.AllreduceAlgorithm.RING, 0)
             if IS_LINUX:
                 with pytest.raises(RuntimeError, match=pattern):
                     xp.reduce_scatter(ctx, fp, fp, 2, [1, 1], gt, op)
 
     ibuf = np.zeros(2, dtype=np.int32)
     ip = ibuf.ctypes.data
-    for _, gt in [("glooInt32", gloo_type("glooInt32")), ("glooFloat32", gloo_type("glooFloat32"))]:
+    for _, gt in [
+        ("glooInt32", gloo_type("glooInt32")),
+        ("glooFloat32", gloo_type("glooFloat32")),
+    ]:
         with pytest.raises(RuntimeError, match="ReduceOp.UNUSED"):
             xp.reduce(ctx, ip, ip, 2, gt, xp.ReduceOp.UNUSED, 0, 0)
         with pytest.raises(RuntimeError, match="ReduceOp.UNUSED"):
@@ -605,9 +596,7 @@ def test_bitwise_and_unused_errors_are_clear():
             )
         if IS_LINUX:
             with pytest.raises(RuntimeError, match="ReduceOp.UNUSED"):
-                xp.reduce_scatter(
-                    ctx, ip, ip, 2, [1, 1], gt, xp.ReduceOp.UNUSED
-                )
+                xp.reduce_scatter(ctx, ip, ip, 2, [1, 1], gt, xp.ReduceOp.UNUSED)
 
 
 # ---------------------------------------------------------------------------
@@ -743,7 +732,9 @@ def _reduce_timeout_workspace_worker(rank, port, timed_out):
 def test_reduce_workspace_lease_released_on_timeout(unused_tcp_port):
     ctx = mp.get_context("spawn")
     timed_out = ctx.Event()
-    run_ranks(_reduce_timeout_workspace_worker, 2, unused_tcp_port, timed_out, timeout=60)
+    run_ranks(
+        _reduce_timeout_workspace_worker, 2, unused_tcp_port, timed_out, timeout=60
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -794,7 +785,9 @@ def _workspace_reduce_worker(rank, port):
             workspace=ws_arg,
         )
 
-    def check_root_and_stats(recv, expected, sentinel, expected_tuple=None, retained=None):
+    def check_root_and_stats(
+        recv, expected, sentinel, expected_tuple=None, retained=None
+    ):
         if rank == root:
             np.testing.assert_array_equal(recv, expected)
             if expected_tuple is not None:
@@ -1130,9 +1123,7 @@ def test_reduce_scatter_validation_errors():
         xp.reduce_scatter(ctx, p, p, 2, [2], gt, xp.ReduceOp.SUM)
     with pytest.raises(ValueError, match=r"recvElems\[1\] must be non-negative"):
         xp.reduce_scatter(ctx, p, p, 1, [1, -1], gt, xp.ReduceOp.SUM)
-    with pytest.raises(
-        ValueError, match=r"sum\(recvElems\) must equal size"
-    ):
+    with pytest.raises(ValueError, match=r"sum\(recvElems\) must equal size"):
         xp.reduce_scatter(ctx, p, p, 2, [1, 2], gt, xp.ReduceOp.SUM)
     with pytest.raises(ValueError, match="exceeds INT_MAX"):
         xp.reduce_scatter(ctx, p, p, 2**31, [2**30, 2**30], gt, xp.ReduceOp.SUM)
@@ -1267,9 +1258,7 @@ def _scatter_guarded_worker(rank, port):
             4,
         )
     else:
-        xp.scatter(
-            pg._context, [1, 2], recv[:2].ctypes.data, 2, gt, 0, 4
-        )
+        xp.scatter(pg._context, [1, 2], recv[:2].ctypes.data, 2, gt, 0, 4)
     check(send0, send1, recv)
 
 
@@ -1295,7 +1284,10 @@ def _scatter_guarded_three_worker(rank, port):
     )
     for i, s in enumerate(slices):
         np.testing.assert_array_equal(
-            s, np.array([10 + 2 * i, 11 + 2 * i, 901 + 2 * i, 902 + 2 * i], dtype=np.int32)
+            s,
+            np.array(
+                [10 + 2 * i, 11 + 2 * i, 901 + 2 * i, 902 + 2 * i], dtype=np.int32
+            ),
         )
     xp.barrier(pg._context, 12)
 

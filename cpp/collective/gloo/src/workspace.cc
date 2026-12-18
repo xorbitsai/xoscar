@@ -12,10 +12,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License. */
 
-#include <workspace.h>
-
 #include <algorithm>
 #include <utility>
+#include <workspace.h>
 
 namespace xoscar {
 
@@ -32,8 +31,7 @@ struct Workspace::Buffer {
 
 Workspace::Lease::Lease(std::shared_ptr<Workspace> owner,
                         Buffer *buffer) noexcept
-    : owner_(std::move(owner)),
-      buffer_(buffer),
+    : owner_(std::move(owner)), buffer_(buffer),
       data_(buffer != nullptr ? buffer->data.get() : nullptr),
       capacity_(buffer != nullptr ? buffer->capacity : 0) {}
 
@@ -159,8 +157,8 @@ void Workspace::release(Buffer *buffer) noexcept {
 void Workspace::trim_locked() noexcept {
     // Evict the largest free buffers first: they are the least likely to be
     // reused by the common small-request pattern and dominate retained bytes.
-    while (buffers_.size() > max_buffers_ ||
-           retained_bytes_ > max_retain_bytes_) {
+    while (buffers_.size() > max_buffers_
+           || retained_bytes_ > max_retain_bytes_) {
         Buffer *victim = nullptr;
         for (auto &buffer : buffers_) {
             if (!buffer->leased) {
@@ -177,11 +175,12 @@ void Workspace::trim_locked() noexcept {
         retained_bytes_ -= victim->capacity;
         // Erasing the record destroys the Buffer; its unique_ptr[] releases
         // the storage.
-        auto it = std::find_if(
-            buffers_.begin(), buffers_.end(),
-            [victim](const std::unique_ptr<Buffer> &candidate) {
-                return candidate.get() == victim;
-            });
+        auto it
+            = std::find_if(buffers_.begin(),
+                           buffers_.end(),
+                           [victim](const std::unique_ptr<Buffer> &candidate) {
+                               return candidate.get() == victim;
+                           });
         if (it != buffers_.end()) {
             buffers_.erase(it);
         }

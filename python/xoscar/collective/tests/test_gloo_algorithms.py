@@ -59,7 +59,9 @@ def _free_port():
         return sock.getsockname()[1]
 
 
-def _make_pg(rank, world_size, port, group_name=None, *, session=None, global_ranks=None):
+def _make_pg(
+    rank, world_size, port, group_name=None, *, session=None, global_ranks=None
+):
     from ..process_group import ProcessGroup, ProcessGroupGloo
 
     options = ProcessGroup.Options()
@@ -126,9 +128,9 @@ def _run_workers(target, world_size, timeout=120):
         (i, proc.exitcode) for i, proc in enumerate(processes) if proc.exitcode != 0
     ]
     assert not bad_codes, f"Gloo workers exited nonzero: {bad_codes}. {details}"
-    assert oks == list(range(world_size)), (
-        f"missing worker results: got {oks}, messages={messages}"
-    )
+    assert oks == list(
+        range(world_size)
+    ), f"missing worker results: got {oks}, messages={messages}"
 
 
 def _worker_entry(rank, world_size, port, queue, body):
@@ -181,8 +183,11 @@ def _allreduce_body(rank, world_size, port):
     send2 = np.arange(15, dtype=np.float32).reshape(3, 5) + rank
     recv2 = np.zeros_like(send2)
     pg.allreduce(
-        send2, recv2, op=CollectiveReduceOp.SUM,
-        algorithm=AllReduceAlgorithm.BCUBE, tag=5,
+        send2,
+        recv2,
+        op=CollectiveReduceOp.SUM,
+        algorithm=AllReduceAlgorithm.BCUBE,
+        tag=5,
     )
     expected2 = np.arange(15, dtype=np.float32).reshape(3, 5) * world_size + sum(
         range(world_size)
@@ -277,7 +282,9 @@ def _subgroup_body(rank, world_size, port):
             (AllReduceAlgorithm.RING, 3),
             (AllReduceAlgorithm.BCUBE, 30),
         ):
-            value = rank + 1 if algorithm is AllReduceAlgorithm.RING else 10 * (rank + 1)
+            value = (
+                rank + 1 if algorithm is AllReduceAlgorithm.RING else 10 * (rank + 1)
+            )
             send = np.full(3, value, dtype=np.int32)
             recv = np.zeros(3, dtype=np.int32)
             pg_sub.allreduce(send, recv, algorithm=algorithm, tag=9)
@@ -384,7 +391,9 @@ def _reduce_scatter_worker(rank, world_size, port, queue):
     _worker_entry(rank, world_size, port, queue, _reduce_scatter_body)
 
 
-@pytest.mark.skipif(not is_linux(), reason="Gloo reduce_scatter is Linux-only (uv lacks it)")
+@pytest.mark.skipif(
+    not is_linux(), reason="Gloo reduce_scatter is Linux-only (uv lacks it)"
+)
 def test_gloo_reduce_scatter_unequal_and_inplace():
     _run_workers(_reduce_scatter_worker, 3)
 
@@ -395,7 +404,7 @@ def test_gloo_reduce_scatter_unequal_and_inplace():
 
 
 def _local_validation_body(rank, world_size, port):
-    from ..common import AllReduceAlgorithm, CollectiveReduceOp
+    from ..common import AllReduceAlgorithm
 
     pg = _make_pg(rank, world_size, port)
     send = np.arange(8, dtype=np.int32)
@@ -414,19 +423,50 @@ def _local_validation_body(rank, world_size, port):
     readonly.flags.writeable = False
     expect(ValueError, lambda: pg.allreduce(send, readonly))
     expect(TypeError, lambda: pg.allreduce(send, np.zeros(8, dtype=np.float32)))
-    expect(ValueError, lambda: pg.allreduce(send, np.zeros(8, dtype=np.int32), algorithm=42))
-    expect(TypeError, lambda: pg.allreduce(send, np.zeros(8, dtype=np.int32), algorithm="ring"))
+    expect(
+        ValueError,
+        lambda: pg.allreduce(send, np.zeros(8, dtype=np.int32), algorithm=42),
+    )
+    expect(
+        TypeError,
+        lambda: pg.allreduce(send, np.zeros(8, dtype=np.int32), algorithm="ring"),
+    )
     expect(ValueError, lambda: pg.allreduce(send, np.zeros(8, dtype=np.int32), tag=-1))
-    expect(ValueError, lambda: pg.reduce(send, np.zeros(8, dtype=np.int32), root=world_size))
-    expect(ValueError, lambda: pg.reduce_scatter(send, np.zeros(2, dtype=np.int32), [1, 6]))
-    expect(TypeError, lambda: pg.reduce_scatter(send, np.zeros(2, dtype=np.int32), [3, 5.0]))
-    expect(TypeError, lambda: pg.reduce_scatter(send, np.zeros(2, dtype=np.int32), [True, 7]))
-    expect(ValueError, lambda: pg.alltoall(np.arange(5, dtype=np.int32), np.zeros(5, dtype=np.int32)))
+    expect(
+        ValueError,
+        lambda: pg.reduce(send, np.zeros(8, dtype=np.int32), root=world_size),
+    )
+    expect(
+        ValueError, lambda: pg.reduce_scatter(send, np.zeros(2, dtype=np.int32), [1, 6])
+    )
+    expect(
+        TypeError,
+        lambda: pg.reduce_scatter(send, np.zeros(2, dtype=np.int32), [3, 5.0]),
+    )
+    expect(
+        TypeError,
+        lambda: pg.reduce_scatter(send, np.zeros(2, dtype=np.int32), [True, 7]),
+    )
+    expect(
+        ValueError,
+        lambda: pg.alltoall(np.arange(5, dtype=np.int32), np.zeros(5, dtype=np.int32)),
+    )
     # Root-only send validation: non-root ranks pass an invalid (read-only)
     # receive buffer, so every rank fails locally without entering native code.
     if rank == 0:
-        expect(ValueError, lambda: pg.scatter([send[:4]] * (world_size - 1), np.zeros(4, dtype=np.int32)))
-        expect(TypeError, lambda: pg.scatter(np.arange(16, dtype=np.int32).reshape(world_size, -1), np.zeros(4, dtype=np.int32)))
+        expect(
+            ValueError,
+            lambda: pg.scatter(
+                [send[:4]] * (world_size - 1), np.zeros(4, dtype=np.int32)
+            ),
+        )
+        expect(
+            TypeError,
+            lambda: pg.scatter(
+                np.arange(16, dtype=np.int32).reshape(world_size, -1),
+                np.zeros(4, dtype=np.int32),
+            ),
+        )
         expect(TypeError, lambda: pg.gather(send, np.zeros(8, dtype=np.float32)))
     else:
         ro = np.zeros(4, dtype=np.int32)
