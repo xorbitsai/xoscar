@@ -158,6 +158,9 @@ enum class QueryType : uint8_t {
     APPEND,
     MULTI_GET,
     MULTI_SET,
+    // R4 Q06: erase all data keys starting with a prefix; replies int64 count.
+    // Appended at the end so every existing opcode is unchanged.
+    DELETE_PREFIX,
 };
 
 enum class CheckResponseType : uint8_t { READY, NOT_READY };
@@ -193,6 +196,7 @@ private:
     void checkHandler(int socket) const;
     void getNumKeysHandler(int socket) const;
     void deleteHandler(int socket);
+    void deletePrefixHandler(int socket);
     void waitHandler(int socket);
     void watchHandler(int socket);
     void appendHandler(int socket);
@@ -320,6 +324,8 @@ void TCPStoreMasterDaemon::query(int socket) {
         multiGetHandler(socket);
     } else if (qt == QueryType::MULTI_SET) {
         multiSetHandler(socket);
+    } else if (qt == QueryType::DELETE_PREFIX) {
+        deletePrefixHandler(socket);
     } else {
         throw std::runtime_error("Unexpected query type");
     }
@@ -458,6 +464,34 @@ void TCPStoreMasterDaemon::deleteHandler(int socket) {
             key, WatchResponseType::KEY_DELETED, oldData, newData);
     }
     auto numDeleted = tcpStore_.erase(key);
+    tcputil::sendValue<int64_t>(socket, numDeleted);
+}
+
+void TCPStoreMasterDaemon::deletePrefixHandler(int socket) {
+    // R4 Q06: erase every data_ key that starts with `prefix` (the client
+    // sends the normal store-prefixed key path, e.g. "/xoscar/<nonce>/...")
+    // and reply with the number of keys removed. Watchers of each removed key
+    // are notified exactly like single-key DELETE_KEY. Waiting sockets are not
+    // tracked by key in a way that needs updating on delete (mirrors
+    // deleteHandler). The master daemon is single-threaded, so the map cannot
+    // change underneath this scan.
+    std::string prefix = tcputil::recvString(socket);
+    int64_t numDeleted = 0;
+    for (auto it = tcpStore_.begin(); it != tcpStore_.end();) {
+        const bool matches
+            = it->first.size() >= prefix.size()
+              && it->first.compare(0, prefix.size(), prefix) == 0;
+        if (!matches) {
+            ++it;
+            continue;
+        }
+        std::vector<uint8_t> oldData = it->second;
+        std::vector<uint8_t> newData;
+        sendKeyUpdatesToClients(it->first, WatchResponseType::KEY_DELETED,
+                                oldData, newData);
+        it = tcpStore_.erase(it);
+        ++numDeleted;
+    }
     tcputil::sendValue<int64_t>(socket, numDeleted);
 }
 
@@ -908,14 +942,50 @@ std::shared_ptr<TCPServer> TCPServer::start(const TCPStoreOptions &opts) {
     return server;
 }
 
+// Internal sentinel thrown by deadline-aware send/receive helpers when the
+// caller's deadline expires before a complete frame was written/read. The
+// connection is then mid-frame (dirty) and the RPC wrapper drops it.
+class DeadlineExceeded : public std::runtime_error {
+public:
+    DeadlineExceeded() : std::runtime_error("TCPStore deadline exceeded") {}
+};
+
+namespace {
+
+// Round a remaining duration up to whole milliseconds (min 1 ms) for
+// SO_RCVTIMEO / SO_SNDTIMEO.
+inline std::chrono::milliseconds ceilTimeoutMs(
+    std::chrono::steady_clock::duration remaining) {
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+    if (std::chrono::duration_cast<std::chrono::steady_clock::duration>(ms)
+        < remaining) {
+        ms += std::chrono::milliseconds(1);
+    }
+    if (ms.count() < 1) {
+        ms = std::chrono::milliseconds(1);
+    }
+    return ms;
+}
+
+}  // namespace
+
 class TCPClient {
 public:
     static std::unique_ptr<TCPClient> connect(const SocketAddress &addr,
                                               const TCPStoreOptions &opts);
 
+    // Blocking write (no deadline): used by write-only RPCs.
     void sendRaw(uint8_t *data, size_t lenght) {
         tcputil::sendBytes(socket_.handle(), data, lenght);
     }
+
+    // Deadline-aware send: sends all bytes before `deadline` when
+    // hasDeadline; returns false if the deadline expired first. Throws on
+    // transport error. SO_SNDTIMEO is recomputed from the remaining budget
+    // before every send and restored afterwards.
+    bool sendRawUntil(const uint8_t *data, size_t length,
+                      std::chrono::steady_clock::time_point deadline,
+                      bool hasDeadline);
 
     std::vector<std::uint8_t> receiveBits() {
         return tcputil::recvVector<std::uint8_t>(socket_.handle());
@@ -926,7 +996,41 @@ public:
         return tcputil::recvValue<T>(socket_.handle());
     }
 
+    // Deadline-aware receive: reads exactly `size` bytes before `deadline`
+    // (hasDeadline=false => blocking). Returns false if the deadline expired
+    // before the read completed (the stream is then mid-frame); throws on
+    // EOF/transport error. SO_RCVTIMEO is recomputed from the remaining budget
+    // before every recv and restored to blocking afterwards.
+    bool receiveExactUntil(uint8_t *buffer, size_t size,
+                           std::chrono::steady_clock::time_point deadline,
+                           bool hasDeadline);
+
+    template <typename T>
+    bool receiveValueUntil(T &value,
+                           std::chrono::steady_clock::time_point deadline,
+                           bool hasDeadline) {
+        return receiveExactUntil(reinterpret_cast<uint8_t *>(&value),
+                                 sizeof(T), deadline, hasDeadline);
+    }
+
+    // Reads a length-prefixed byte vector before `deadline`; false means the
+    // deadline expired at/inside the header or payload (frame incomplete).
+    bool receiveBitsUntil(std::vector<std::uint8_t> &out,
+                          std::chrono::steady_clock::time_point deadline,
+                          bool hasDeadline) {
+        std::uint64_t size = 0;
+        if (!receiveValueUntil(size, deadline, hasDeadline)) {
+            return false;
+        }
+        out.resize(static_cast<size_t>(size));
+        if (out.empty()) {
+            return true;
+        }
+        return receiveExactUntil(out.data(), out.size(), deadline, hasDeadline);
+    }
+
     void setTimeout(std::chrono::milliseconds value);
+    void setSendTimeout(std::chrono::milliseconds value);
 
     explicit TCPClient(Socket &&socket) : socket_{std::move(socket)} {}
 
@@ -936,17 +1040,15 @@ private:
 
 std::unique_ptr<TCPClient> TCPClient::connect(const SocketAddress &addr,
                                               const TCPStoreOptions &opts) {
-    auto timeout
-        = std::chrono::duration_cast<std::chrono::seconds>(opts.timeout);
     Socket socket = Socket::connect(
-        addr.host, addr.port, SocketOptions{}.connect_timeout(timeout));
+        addr.host, addr.port, SocketOptions{}.connect_timeout(opts.timeout));
 
     return std::make_unique<TCPClient>(std::move(socket));
 }
 
 void TCPClient::setTimeout(std::chrono::milliseconds value) {
-    if (value == std::chrono::milliseconds::zero()) {
-        return;
+    if (value.count() < 0) {
+        value = std::chrono::milliseconds::zero();
     }
 
 #ifdef _WIN32
@@ -963,6 +1065,170 @@ void TCPClient::setTimeout(std::chrono::milliseconds value) {
                                           SO_RCVTIMEO,
                                           reinterpret_cast<char *>(&timeout),
                                           sizeof(timeout)));
+}
+
+void TCPClient::setSendTimeout(std::chrono::milliseconds value) {
+    if (value.count() < 0) {
+        value = std::chrono::milliseconds::zero();
+    }
+
+#ifdef _WIN32
+    DWORD timeout = static_cast<DWORD>(value.count());
+#else
+    struct timeval timeout = {
+        .tv_sec = value.count() / 1000,
+        .tv_usec = static_cast<suseconds_t>((value.count() % 1000) * 1000),
+    };
+#endif
+    SYSCHECK_ERR_RETURN_NEG1(::setsockopt(socket_.handle(),
+                                          SOL_SOCKET,
+                                          SO_SNDTIMEO,
+                                          reinterpret_cast<char *>(&timeout),
+                                          sizeof(timeout)));
+}
+
+bool TCPClient::sendRawUntil(const uint8_t *data, size_t length,
+                             std::chrono::steady_clock::time_point deadline,
+                             bool hasDeadline) {
+    size_t sent = 0;
+    auto restore = [this]() noexcept {
+        try {
+            setSendTimeout(std::chrono::milliseconds::zero());
+        } catch (...) {
+        }
+    };
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    while (sent < length) {
+        if (hasDeadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                restore();
+                return false;
+            }
+            setSendTimeout(ceilTimeoutMs(deadline - now));
+        } else {
+            setSendTimeout(std::chrono::milliseconds::zero());
+        }
+#ifdef _WIN32
+        const int n = ::send(static_cast<SOCKET>(socket_.handle()),
+                             reinterpret_cast<const char *>(data + sent),
+                             static_cast<int>(length - sent), flags);
+        if (n == SOCKET_ERROR) {
+            const int err = WSAGetLastError();
+            if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) {
+                if (hasDeadline
+                    && std::chrono::steady_clock::now() >= deadline) {
+                    restore();
+                    return false;
+                }
+                continue;
+            }
+            if (err == WSAEINTR) {
+                continue;
+            }
+            restore();
+            throw std::system_error(err, std::system_category());
+        }
+#else
+        const ssize_t n
+            = ::send(socket_.handle(), data + sent, length - sent, flags);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (hasDeadline
+                    && std::chrono::steady_clock::now() >= deadline) {
+                    restore();
+                    return false;
+                }
+                continue;
+            }
+            restore();
+            throw std::system_error(errno, std::system_category());
+        }
+#endif
+        if (n == 0) {
+            restore();
+            throw std::system_error(ECONNRESET, std::system_category());
+        }
+        sent += static_cast<size_t>(n);
+    }
+    restore();
+    return true;
+}
+
+bool TCPClient::receiveExactUntil(
+    uint8_t *buffer, size_t size,
+    std::chrono::steady_clock::time_point deadline, bool hasDeadline) {
+    size_t received = 0;
+    auto restore = [this]() noexcept {
+        try {
+            setTimeout(std::chrono::milliseconds::zero());
+        } catch (...) {
+        }
+    };
+    while (received < size) {
+        if (hasDeadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                restore();
+                return false;
+            }
+            setTimeout(ceilTimeoutMs(deadline - now));
+        } else {
+            setTimeout(std::chrono::milliseconds::zero());
+        }
+#ifdef _WIN32
+        const int n = ::recv(static_cast<SOCKET>(socket_.handle()),
+                             reinterpret_cast<char *>(buffer + received),
+                             static_cast<int>(size - received), 0);
+        if (n == SOCKET_ERROR) {
+            const int err = WSAGetLastError();
+            if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) {
+                if (hasDeadline
+                    && std::chrono::steady_clock::now() >= deadline) {
+                    restore();
+                    return false;
+                }
+                continue;
+            }
+            if (err == WSAEINTR) {
+                continue;
+            }
+            restore();
+            throw std::system_error(err, std::system_category());
+        }
+#else
+        const ssize_t n
+            = ::recv(socket_.handle(), buffer + received, size - received, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (hasDeadline
+                    && std::chrono::steady_clock::now() >= deadline) {
+                    restore();
+                    return false;
+                }
+                continue;
+            }
+            restore();
+            throw std::system_error(errno, std::system_category());
+        }
+#endif
+        if (n == 0) {
+            restore();
+            throw std::system_error(ECONNRESET, std::system_category());
+        }
+        received += static_cast<size_t>(n);
+    }
+    restore();
+    return true;
 }
 
 class TCPCallbackClient {
@@ -985,10 +1251,8 @@ private:
 std::unique_ptr<TCPCallbackClient>
 TCPCallbackClient::connect(const SocketAddress &addr,
                            const TCPStoreOptions &opts) {
-    auto timeout
-        = std::chrono::duration_cast<std::chrono::seconds>(opts.timeout);
     Socket socket = Socket::connect(
-        addr.host, addr.port, SocketOptions{}.connect_timeout(timeout));
+        addr.host, addr.port, SocketOptions{}.connect_timeout(opts.timeout));
 
     int rawSocket = socket.handle();
 
@@ -1015,6 +1279,8 @@ class SendBuffer {
     const size_t FLUSH_WATERMARK = 1440;
     std::vector<uint8_t> buffer;
     detail::TCPClient &client;
+    std::chrono::steady_clock::time_point deadline_{};
+    bool hasDeadline_{false};
 
     void maybeFlush() {
         if (buffer.size() >= FLUSH_WATERMARK) {
@@ -1023,8 +1289,10 @@ class SendBuffer {
     }
 
 public:
-    SendBuffer(detail::TCPClient &client, detail::QueryType cmd)
-        : client(client) {
+    SendBuffer(detail::TCPClient &client, detail::QueryType cmd,
+               std::chrono::steady_clock::time_point deadline = {},
+               bool hasDeadline = false)
+        : client(client), deadline_(deadline), hasDeadline_(hasDeadline) {
         buffer.reserve(32);  // enough for most commands
         buffer.push_back((uint8_t) cmd);
     }
@@ -1050,7 +1318,10 @@ public:
 
     void flush() {
         if (buffer.size() > 0) {
-            client.sendRaw(buffer.data(), buffer.size());
+            if (!client.sendRawUntil(buffer.data(), buffer.size(), deadline_,
+                                     hasDeadline_)) {
+                throw detail::DeadlineExceeded();
+            }
             buffer.clear();
         }
     }
@@ -1059,6 +1330,100 @@ public:
 }  // namespace detail
 
 using detail::Socket;
+
+namespace {
+
+// Transport errors (and a reconnect attempt bounded by a short slice, not by
+// the caller's wait deadline) must not be misclassified as a deadline expiry.
+// Keep the diagnosis but avoid the exact "timed out" marker used only by
+// doWait's own deadline expiry.
+std::string sanitizeNonDeadlineError(std::string message) {
+    const std::string marker = "timed out";
+    for (std::size_t pos = message.find(marker); pos != std::string::npos;
+         pos = message.find(marker, pos + 1)) {
+        message.replace(pos, marker.size(), "timeout");
+    }
+    return message;
+}
+
+// Non-timeout control error for a deadline-expired RPC whose connection was
+// reset (a late/partial response must never be read by a later RPC).
+std::string deadlineExceededMessage(const char *rpc,
+                                    std::chrono::milliseconds budget) {
+    return std::string("TCPStore ") + rpc + " deadline exceeded after "
+           + std::to_string(budget.count())
+           + " ms; the connection was reset and must not be reused";
+}
+
+// Lock-wait expiry must not touch the connection: another thread still owns
+// it (and may be mid-frame).
+std::string deadlineExceededLockMessage(const char *rpc,
+                                        std::chrono::milliseconds budget) {
+    return std::string("TCPStore ") + rpc + " deadline exceeded after "
+           + std::to_string(budget.count())
+           + " ms while waiting for an in-progress store operation; the "
+             "connection was not modified";
+}
+
+std::string waitTimeoutMessage(const std::vector<std::string> &keys,
+                               std::chrono::milliseconds budget) {
+    std::string message = "TCPStore wait timed out after "
+                          + std::to_string(budget.count()) + " ms waiting for "
+                          + std::to_string(keys.size()) + " key(s)";
+    if (!keys.empty()) {
+        message += " (first key: '" + keys.front() + "')";
+    }
+    return message;
+}
+
+}  // namespace
+
+std::chrono::milliseconds TCPStore::defaultReceiveTimeout() const {
+    constexpr auto kDefaultReceiveTimeout = std::chrono::milliseconds(1000);
+    if (timeout_ != kNoTimeout && timeout_.count() > 0
+        && timeout_ < kDefaultReceiveTimeout) {
+        return timeout_;
+    }
+    return kDefaultReceiveTimeout;
+}
+
+std::unique_lock<std::timed_mutex>
+TCPStore::lockBefore(Clock::time_point deadline, bool hasDeadline) {
+    std::unique_lock<std::timed_mutex> lock(activeOpLock_, std::defer_lock);
+    if (hasDeadline) {
+        (void) lock.try_lock_until(deadline);
+    } else {
+        lock.lock();
+    }
+    return lock;
+}
+
+template <typename Fn>
+auto TCPStore::runBoundedRpc(const char *rpc, Clock::time_point deadline,
+                             bool hasDeadline,
+                             std::chrono::milliseconds budgetMs,
+                             Fn &&readResponse) -> decltype(readResponse()) {
+    try {
+        auto result = readResponse();
+        if (!hasDeadline || Clock::now() < deadline) {
+            return result;
+        }
+    } catch (const detail::DeadlineExceeded &) {
+        dropClientConnection();
+        throw std::runtime_error(deadlineExceededMessage(rpc, budgetMs));
+    } catch (const std::exception &e) {
+        // Transport error / EOF / protocol error: the connection is unusable
+        // (or mid-frame); drop it so no later RPC can read a stale response.
+        dropClientConnection();
+        throw std::runtime_error(sanitizeNonDeadlineError(
+            std::string("TCPStore ") + rpc
+            + " failed to receive response: " + e.what()));
+    }
+    // The response completed at/after the caller's deadline: never return
+    // success after the deadline.
+    dropClientConnection();
+    throw std::runtime_error(deadlineExceededMessage(rpc, budgetMs));
+}
 
 // TCPStore class methods
 TCPStore::TCPStore(const std::string &masterAddr,
@@ -1105,15 +1470,40 @@ void TCPStore::waitForWorkers() {
         return;
     }
 
-    incrementValueBy(initKey_, 1);
+    {
+        const auto budget = defaultReceiveTimeout();
+        const auto deadline = Clock::now() + budget;
+        auto lock = lockBefore(deadline, true);
+        if (!lock.owns_lock()) {
+            throw std::runtime_error(
+                deadlineExceededLockMessage("ADD", budget));
+        }
+        incrementValueBy(initKey_, 1, deadline, budget);
+    }
 
     // Let server block until all workers have completed, this ensures that
     // the server daemon thread is always running until the very end
     if (server_) {
         const auto start = std::chrono::steady_clock::now();
         while (true) {
-            // TODO: Any chance to make this cleaner?
-            std::vector<uint8_t> value = doGet(initKey_);
+            const bool hasWaitDeadline
+                = timeout_ != kNoTimeout && timeout_.count() > 0;
+            const auto waitBudget
+                = hasWaitDeadline ? timeout_ : std::chrono::milliseconds(0);
+            const auto waitDeadline = Clock::now() + waitBudget;
+            std::vector<uint8_t> value;
+            {
+                auto lock = lockBefore(waitDeadline, hasWaitDeadline);
+                if (!lock.owns_lock()) {
+                    throw std::runtime_error(
+                        waitTimeoutMessage({initKey_}, waitBudget));
+                }
+                doWait({initKey_}, waitDeadline, hasWaitDeadline, waitBudget,
+                       true, "wait", lock);
+                const auto recvBudget = defaultReceiveTimeout();
+                const auto recvDeadline = Clock::now() + recvBudget;
+                value = getTCPWithin(initKey_, recvDeadline, true, recvBudget);
+            }
             auto buf = reinterpret_cast<const char *>(value.data());
             auto len = value.size();
             int numWorkersCompleted = std::stoi(std::string(buf, len));
@@ -1121,7 +1511,7 @@ void TCPStore::waitForWorkers() {
                 break;
             }
             const auto elapsed
-                = std::chrono::duration_cast<std::chrono::seconds>(
+                = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start);
             if (timeout_ != kNoTimeout && elapsed > timeout_) {
                 break;
@@ -1134,98 +1524,520 @@ void TCPStore::waitForWorkers() {
 
 void TCPStore::setTCP(const std::string &key,
                       const std::vector<uint8_t> &data) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
-    detail::SendBuffer buffer(*client_, detail::QueryType::SET);
-    buffer.appendString(keyPrefix_ + key);
-    buffer.appendBytes(data);
-    buffer.flush();
+    setTCP(key, data, defaultReceiveTimeout());
+}
+
+void TCPStore::setTCP(const std::string &key,
+                      const std::vector<uint8_t> &data,
+                      const std::chrono::milliseconds &timeout) {
+    const auto budget
+        = timeout.count() > 0 ? timeout : std::chrono::milliseconds(1);
+    // R4 Q05: ONE total deadline covers the activeOpLock_ wait, the complete
+    // SET frame send and the final now < deadline check. SET has no response.
+    const auto deadline = Clock::now() + budget;
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        // Another thread owns the connection: do not touch it.
+        throw std::runtime_error(deadlineExceededLockMessage("SET", budget));
+    }
+    try {
+        detail::TCPClient &client = requireClient();
+        detail::SendBuffer buffer(client, detail::QueryType::SET, deadline,
+                                  true);
+        buffer.appendString(keyPrefix_ + key);
+        buffer.appendBytes(data);
+        buffer.flush();
+        if (Clock::now() < deadline) {
+            return;
+        }
+    } catch (const detail::DeadlineExceeded &) {
+        // The send expired mid-frame (or before it started): the connection is
+        // dirty and must not be reused.
+        dropClientConnection();
+        throw std::runtime_error(deadlineExceededMessage("SET", budget));
+    } catch (const std::exception &e) {
+        // Transport/protocol error while sending (possibly mid-frame): drop
+        // the dirty connection so a later RPC can never reuse it.
+        dropClientConnection();
+        throw std::runtime_error(sanitizeNonDeadlineError(
+            std::string("TCPStore SET failed to send request: ") + e.what()));
+    }
+    // The complete frame was sent only at/after the total deadline: never
+    // report success after it; the connection is dropped because the peer may
+    // already be processing the write.
+    dropClientConnection();
+    throw std::runtime_error(deadlineExceededMessage("SET", budget));
 }
 
 std::vector<uint8_t>
 TCPStore::compareSet(const std::string &key,
                      const std::vector<uint8_t> &expectedValue,
                      const std::vector<uint8_t> &desiredValue) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
-    detail::SendBuffer buffer(*client_, detail::QueryType::COMPARE_SET);
-    buffer.appendString(keyPrefix_ + key);
-    buffer.appendBytes(expectedValue);
-    buffer.appendBytes(desiredValue);
-    buffer.flush();
+    return compareSet(key, expectedValue, desiredValue,
+                      defaultReceiveTimeout());
+}
 
-    return client_->receiveBits();
+std::vector<uint8_t>
+TCPStore::compareSet(const std::string &key,
+                     const std::vector<uint8_t> &expectedValue,
+                     const std::vector<uint8_t> &desiredValue,
+                     const std::chrono::milliseconds &timeout) {
+    const auto budget
+        = timeout.count() > 0 ? timeout : std::chrono::milliseconds(1);
+    const auto deadline = Clock::now() + budget;
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(
+            deadlineExceededLockMessage("COMPARE_SET", budget));
+    }
+    return runBoundedRpc("COMPARE_SET", deadline, true, budget,
+                         [&]() {
+                             detail::TCPClient &client = requireClient();
+                             detail::SendBuffer buffer(
+                                 client, detail::QueryType::COMPARE_SET,
+                                 deadline, true);
+                             buffer.appendString(keyPrefix_ + key);
+                             buffer.appendBytes(expectedValue);
+                             buffer.appendBytes(desiredValue);
+                             buffer.flush();
+                             std::vector<std::uint8_t> result;
+                             if (!client.receiveBitsUntil(result, deadline,
+                                                          true)) {
+                                 throw detail::DeadlineExceeded();
+                             }
+                             return result;
+                         });
 }
 
 std::vector<uint8_t> TCPStore::getTCP(const std::string &key) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
-    return doGet(keyPrefix_ + key);
+    const auto prefixed = keyPrefix_ + key;
+    const bool hasWaitDeadline = timeout_ != kNoTimeout && timeout_.count() > 0;
+    const auto waitBudget
+        = hasWaitDeadline ? timeout_ : std::chrono::milliseconds(0);
+    const auto waitDeadline = Clock::now() + waitBudget;
+    auto lock = lockBefore(waitDeadline, hasWaitDeadline);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(waitTimeoutMessage({prefixed}, waitBudget));
+    }
+    doWait({prefixed}, waitDeadline, hasWaitDeadline, waitBudget, true,
+           "wait", lock);
+    // Default GET: the key-appearance wait uses the store timeout above; the
+    // response receive has its own default bound min(timeout_, 1 s).
+    const auto recvBudget = defaultReceiveTimeout();
+    const auto recvDeadline = Clock::now() + recvBudget;
+    return getTCPWithin(prefixed, recvDeadline, true, recvBudget);
 }
 
-std::vector<uint8_t> TCPStore::doGet(const std::string &key) {
-    std::vector<std::string> keys;
-    keys.push_back(key);
-    doWait(keys, timeout_);
-    detail::SendBuffer buffer(*client_, detail::QueryType::GET);
-    buffer.appendString(key);
-    buffer.flush();
+std::vector<uint8_t>
+TCPStore::getTCP(const std::string &key,
+                 const std::chrono::milliseconds &timeout) {
+    const auto prefixed = keyPrefix_ + key;
+    const auto budget
+        = timeout.count() > 0 ? timeout : std::chrono::milliseconds(1);
+    // Explicit timeout_ms is ONE total deadline covering the lock wait, the
+    // key-appearance wait and the GET send/length/payload reads.
+    const auto deadline = Clock::now() + budget;
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(deadlineExceededLockMessage("GET", budget));
+    }
+    doWait({prefixed}, deadline, true, budget, false, "GET", lock);
+    return getTCPWithin(prefixed, deadline, true, budget);
+}
 
-    return client_->receiveBits();
+std::vector<uint8_t>
+TCPStore::getTCPWithin(const std::string &prefixedKey,
+                       Clock::time_point deadline, bool hasDeadline,
+                       std::chrono::milliseconds budgetMs) {
+    return runBoundedRpc("GET", deadline, hasDeadline, budgetMs, [&]() {
+        detail::TCPClient &client = requireClient();
+        detail::SendBuffer buffer(client, detail::QueryType::GET, deadline,
+                                  hasDeadline);
+        buffer.appendString(prefixedKey);
+        buffer.flush();
+        std::vector<std::uint8_t> result;
+        if (!client.receiveBitsUntil(result, deadline, hasDeadline)) {
+            throw detail::DeadlineExceeded();
+        }
+        return result;
+    });
+}
+
+std::vector<uint8_t> TCPStore::getRecovered(const std::string &key) {
+    return getRecovered(key, defaultReceiveTimeout());
+}
+
+std::vector<uint8_t>
+TCPStore::getRecovered(const std::string &key,
+                       const std::chrono::milliseconds &timeout) {
+    // R4 Q01: read-only recovery of a decision record after an earlier RPC
+    // lost its response. This never uses (or trusts) the existing main
+    // connection: it connects a FRESH control TCPClient to the same host/port
+    // and sends one plain GET for the exact store key (which includes the
+    // session nonce/attempt token on the Python side). It does not call
+    // waitForWorkers, never touches init/, never re-registers a worker and
+    // never replays a write. External freshness is per-connection: a late or
+    // partial response on the old socket can never be consumed here.
+    const auto prefixed = keyPrefix_ + key;
+    const auto budget
+        = timeout.count() > 0 ? timeout : std::chrono::milliseconds(1);
+    // ONE total deadline covers the activeOpLock_ wait, every fresh connect,
+    // each GET send and length/payload receive, and the final now < deadline
+    // check. Missing keys / transient connect or transport failures are
+    // retried on new fresh connections only while this deadline remains.
+    const auto deadline = Clock::now() + budget;
+
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        // Another thread still owns the main connection (and may be
+        // mid-frame): never touch it.
+        throw std::runtime_error(
+            deadlineExceededLockMessage("GET_RECOVERED", budget));
+    }
+
+    constexpr auto kRetryInterval = std::chrono::milliseconds(5);
+    std::unique_ptr<detail::TCPClient> fresh;
+
+    auto remainingUntilDeadline = [&deadline]() -> std::chrono::milliseconds {
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            return std::chrono::milliseconds(1);
+        }
+        const auto remaining
+            = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now);
+        return std::chrono::milliseconds(
+            remaining.count() > 0 ? remaining.count() : 1);
+    };
+
+    // Every failure after the lock was acquired leaves the store unusable:
+    // close the fresh connection, drop the (possibly already dropped) main
+    // connection, and throw a non-timeout RuntimeError (no lowercase
+    // "timed out"). Never return partial/late bytes.
+    auto fail = [&](bool expired, const std::string &detail) -> void {
+        fresh.reset();
+        client_.reset();
+        if (expired) {
+            std::string message
+                = deadlineExceededMessage("GET_RECOVERED", budget);
+            if (!detail.empty()) {
+                message += "; last error: "
+                           + sanitizeNonDeadlineError(detail);
+            }
+            throw std::runtime_error(message);
+        }
+        throw std::runtime_error(sanitizeNonDeadlineError(
+            std::string("TCPStore GET_RECOVERED failed: ") + detail));
+    };
+
+    while (true) {
+        if (Clock::now() >= deadline) {
+            fail(true, std::string());
+        }
+
+        if (!fresh) {
+            // Fresh independent connection; its connect timeout is bounded by
+            // the remaining total budget (never the store's 300 s default).
+            TCPStoreOptions connectOpts;
+            connectOpts.port = addr_.port;
+            connectOpts.timeout = remainingUntilDeadline();
+            try {
+                fresh = detail::TCPClient::connect(addr_, connectOpts);
+            } catch (const std::exception &e) {
+                fresh.reset();
+                if (Clock::now() >= deadline) {
+                    fail(true, e.what());
+                }
+                // The peer may still come back within the remaining budget:
+                // retry a fresh connect after a short, deadline-capped sleep.
+                std::this_thread::sleep_for(std::min(
+                    kRetryInterval, remainingUntilDeadline()));
+                continue;
+            }
+        }
+
+        bool expired = false;
+        bool retry = false;
+        std::vector<uint8_t> result;
+        std::string detail;
+        try {
+            detail::SendBuffer buffer(*fresh, detail::QueryType::GET,
+                                      deadline, true);
+            buffer.appendString(prefixed);
+            buffer.flush();
+            if (!fresh->receiveBitsUntil(result, deadline, true)) {
+                // The total deadline expired in the length header or payload:
+                // the fresh connection is mid-frame/dirty and must be closed.
+                expired = true;
+            }
+        } catch (const detail::DeadlineExceeded &e) {
+            detail = e.what();
+            expired = true;
+        } catch (const std::exception &e) {
+            // EOF (e.g. GET for a missing key: the server aborts the request
+            // and closes the connection) or a transport error. Close this
+            // fresh connection; nothing sent on it can leak into a retry.
+            detail = e.what();
+            retry = true;
+        }
+
+        if (expired || Clock::now() >= deadline) {
+            // Never report success at/after the total deadline.
+            fail(true, detail);
+        }
+        if (retry) {
+            fresh.reset();
+            // A missing key (or a peer that keeps dropping the fresh
+            // connection) may wait until the deadline and then fail boundedly.
+            std::this_thread::sleep_for(std::min(
+                kRetryInterval, remainingUntilDeadline()));
+            continue;
+        }
+
+        // Complete GET response before the deadline: install the fresh clean
+        // connection as the main one so subsequent reads/aborts work. The old
+        // main connection (possibly dirty) is discarded by the assignment.
+        client_ = std::move(fresh);
+        return result;
+    }
 }
 
 int64_t TCPStore::add(const std::string &key, int64_t value) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
-    return incrementValueBy(keyPrefix_ + key, value);
+    const auto budget = defaultReceiveTimeout();
+    const auto deadline = Clock::now() + budget;
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(deadlineExceededLockMessage("ADD", budget));
+    }
+    return incrementValueBy(keyPrefix_ + key, value, deadline, budget);
 }
 
 bool TCPStore::deleteKey(const std::string &key) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
-    detail::SendBuffer buffer(*client_, detail::QueryType::DELETE_KEY);
-    buffer.appendString(keyPrefix_ + key);
-    buffer.flush();
+    return deleteKey(key, defaultReceiveTimeout());
+}
 
-    auto numDeleted = client_->receiveValue<std::int64_t>();
+bool TCPStore::deleteKey(const std::string &key,
+                         const std::chrono::milliseconds &timeout) {
+    const auto budget
+        = timeout.count() > 0 ? timeout : std::chrono::milliseconds(1);
+    const auto deadline = Clock::now() + budget;
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(
+            deadlineExceededLockMessage("DELETE_KEY", budget));
+    }
+    auto numDeleted = runBoundedRpc("DELETE_KEY", deadline, true, budget,
+                                    [&]() {
+                                        detail::TCPClient &client
+                                            = requireClient();
+                                        detail::SendBuffer buffer(
+                                            client,
+                                            detail::QueryType::DELETE_KEY,
+                                            deadline, true);
+                                        buffer.appendString(keyPrefix_ + key);
+                                        buffer.flush();
+                                        std::int64_t result = 0;
+                                        if (!client.receiveValueUntil(
+                                                result, deadline, true)) {
+                                            throw detail::DeadlineExceeded();
+                                        }
+                                        return result;
+                                    });
     return numDeleted == 1;
 }
 
+int64_t TCPStore::deletePrefix(const std::string &prefix) {
+    return deletePrefix(prefix, defaultReceiveTimeout());
+}
+
+int64_t TCPStore::deletePrefix(const std::string &prefix,
+                               const std::chrono::milliseconds &timeout) {
+    const auto budget
+        = timeout.count() > 0 ? timeout : std::chrono::milliseconds(1);
+    const auto deadline = Clock::now() + budget;
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(
+            deadlineExceededLockMessage("DELETE_PREFIX", budget));
+    }
+    return runBoundedRpc("DELETE_PREFIX", deadline, true, budget, [&]() {
+        detail::TCPClient &client = requireClient();
+        detail::SendBuffer buffer(client, detail::QueryType::DELETE_PREFIX,
+                                  deadline, true);
+        buffer.appendString(keyPrefix_ + prefix);
+        buffer.flush();
+        std::int64_t result = 0;
+        if (!client.receiveValueUntil(result, deadline, true)) {
+            throw detail::DeadlineExceeded();
+        }
+        return result;
+    });
+}
+
 void TCPStore::watchKey(const std::string &key, WatchKeyCallback callback) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
+    const std::lock_guard<std::timed_mutex> lock(activeOpLock_);
     callbackClient_->setCallback(keyPrefix_ + key, callback);
 }
 
-int64_t TCPStore::incrementValueBy(const std::string &key, int64_t delta) {
-    detail::SendBuffer buff(*client_, detail::QueryType::ADD);
-    buff.appendString(key);
-    buff.appendValue<std::int64_t>(delta);
-    buff.flush();
-
-    return client_->receiveValue<std::int64_t>();
+int64_t TCPStore::incrementValueBy(const std::string &key, int64_t delta,
+                                   Clock::time_point deadline,
+                                   std::chrono::milliseconds budgetMs) {
+    return runBoundedRpc("ADD", deadline, true, budgetMs, [&]() {
+        detail::TCPClient &client = requireClient();
+        detail::SendBuffer buff(client, detail::QueryType::ADD, deadline, true);
+        buff.appendString(key);
+        buff.appendValue<std::int64_t>(delta);
+        buff.flush();
+        std::int64_t result = 0;
+        if (!client.receiveValueUntil(result, deadline, true)) {
+            throw detail::DeadlineExceeded();
+        }
+        return result;
+    });
 }
 
 int64_t TCPStore::getNumKeys() {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
-    detail::SendBuffer buffer(*client_, detail::QueryType::GETNUMKEYS);
-    buffer.flush();
+    const auto budget = defaultReceiveTimeout();
+    const auto deadline = Clock::now() + budget;
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(
+            deadlineExceededLockMessage("GETNUMKEYS", budget));
+    }
+    return runBoundedRpc("GETNUMKEYS", deadline, true, budget, [&]() {
+        detail::TCPClient &client = requireClient();
+        detail::SendBuffer buffer(client, detail::QueryType::GETNUMKEYS,
+                                  deadline, true);
+        buffer.flush();
+        std::int64_t result = 0;
+        if (!client.receiveValueUntil(result, deadline, true)) {
+            throw detail::DeadlineExceeded();
+        }
+        return result;
+    });
+}
 
-    return client_->receiveValue<std::int64_t>();
+detail::TCPClient &TCPStore::requireClient() {
+    if (!client_) {
+        throw std::runtime_error(
+            "TCPStore connection is unavailable: it was closed after an earlier "
+            "protocol/transport failure; create a new TCPStore to continue");
+    }
+    return *client_;
+}
+
+void TCPStore::dropClientConnection() {
+    // Closing the socket discards any unread bytes, so a late or partial
+    // response can never be consumed by a later request.
+    client_.reset();
+}
+
+void TCPStore::reconnectClient(std::chrono::milliseconds connectTimeout) {
+    // Caller holds activeOpLock_. Drop the dirty connection first; if the
+    // connect below throws, client_ stays null and later operations fail with
+    // requireClient()'s non-timeout error instead of touching a dirty socket.
+    client_.reset();
+    TCPStoreOptions connectOpts;
+    connectOpts.port = addr_.port;
+    connectOpts.timeout = connectTimeout;
+    client_ = detail::TCPClient::connect(addr_, connectOpts);
 }
 
 bool TCPStore::check(const std::vector<std::string> &keys) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
-    detail::SendBuffer buffer(*client_, detail::QueryType::CHECK);
-    buffer.appendValue(keys.size());
+    // Default bound for callers that do not pass an explicit budget: never
+    // wait for a stalled peer longer than min(timeout_, 1000 ms) -- including
+    // the lock wait and every segment of the CHECK.
+    return check(keys, defaultReceiveTimeout());
+}
 
+bool TCPStore::check(const std::vector<std::string> &keys,
+                     const std::chrono::milliseconds &timeout) {
+    std::vector<std::string> prefixedKeys{};
+    prefixedKeys.reserve(keys.size());
     for (const std::string &key : keys) {
-        buffer.appendString(keyPrefix_ + key);
+        prefixedKeys.emplace_back(keyPrefix_ + key);
     }
-    buffer.flush();
 
-    auto response = client_->receiveValue<detail::CheckResponseType>();
+    // A zero/negative budget still issues one bounded probe (1 ms) rather than
+    // behaving like an infinite wait.
+    const auto bound
+        = timeout.count() > 0 ? timeout : std::chrono::milliseconds(1);
+    // ONE total deadline covers the activeOpLock_ wait, the CHECK send and the
+    // response receive, plus the final verification below.
+    const auto deadline = Clock::now() + bound;
+    auto lock = lockBefore(deadline, true);
+    if (!lock.owns_lock()) {
+        // Another thread owns the connection: do not touch it.
+        throw std::runtime_error(
+            deadlineExceededLockMessage("CHECK", bound));
+    }
+    const CheckStatus status = doCheckPrefixed(prefixedKeys, deadline);
+    if (status == CheckStatus::Ready || status == CheckStatus::NotReady) {
+        if (Clock::now() >= deadline) {
+            // A complete response arrived only at/after the total deadline:
+            // never return success after it.
+            dropClientConnection();
+            throw std::runtime_error(deadlineExceededMessage("CHECK", bound));
+        }
+        return status == CheckStatus::Ready;
+    }
+
+    // The CHECK response was incomplete when the total deadline expired. A
+    // late response may still be on the wire: close the connection and mark it
+    // unusable rather than risk reading that response in a later operation.
+    dropClientConnection();
+    throw std::runtime_error(
+        "TCPStore CHECK response timeout after "
+        + std::to_string(bound.count())
+        + " ms; the connection was reset and must not be reused");
+}
+
+TCPStore::CheckStatus TCPStore::doCheckPrefixed(
+    const std::vector<std::string> &prefixedKeys,
+    Clock::time_point sliceDeadline) {
+    // Caller holds activeOpLock_. CHECK is a strict request/response exchange
+    // that registers no server-side waiter, so no asynchronous response is
+    // left behind (unlike WAIT, whose STOP_WAITING reply has no request id).
+    detail::TCPClient &client = requireClient();
+
+    detail::SendBuffer buffer(client, detail::QueryType::CHECK, sliceDeadline,
+                              true);
+    buffer.appendValue(static_cast<std::uint64_t>(prefixedKeys.size()));
+
+    for (const std::string &key : prefixedKeys) {
+        buffer.appendString(key);
+    }
+
+    detail::CheckResponseType response{};
+    bool received = false;
+    try {
+        buffer.flush();
+        received = client.receiveValueUntil(response, sliceDeadline, true);
+    } catch (const detail::DeadlineExceeded &) {
+        return CheckStatus::ResponseTimeout;
+    } catch (const std::exception &e) {
+        // Transport error, EOF or a malformed frame: the connection is
+        // unusable. Drop it so a later request cannot read a stale response;
+        // never report this as the caller's deadline expiring.
+        dropClientConnection();
+        throw std::runtime_error(sanitizeNonDeadlineError(
+            std::string("TCPStore failed to receive CHECK response: ")
+            + e.what()));
+    }
+    if (!received) {
+        // Slice deadline expired with an incomplete response (or the send
+        // itself hit the deadline): dirty connection, caller drops/retries.
+        return CheckStatus::ResponseTimeout;
+    }
     if (response == detail::CheckResponseType::READY) {
-        return true;
+        return CheckStatus::Ready;
     }
     if (response == detail::CheckResponseType::NOT_READY) {
-        return false;
+        return CheckStatus::NotReady;
     }
-    throw std::runtime_error("ready or not_ready response expected");
+    dropClientConnection();
+    throw std::runtime_error(
+        "TCPStore CHECK protocol error: ready or not_ready response expected");
 }
 
 void TCPStore::wait(const std::vector<std::string> &keys) {
@@ -1234,38 +2046,218 @@ void TCPStore::wait(const std::vector<std::string> &keys) {
 
 void TCPStore::wait(const std::vector<std::string> &keys,
                     const std::chrono::milliseconds &timeout) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
     std::vector<std::string> prefixedKeys{};
     prefixedKeys.reserve(keys.size());
     for (const std::string &key : keys) {
         prefixedKeys.emplace_back(keyPrefix_ + key);
     }
 
-    doWait(prefixedKeys, timeout);
+    // ONE total deadline for the whole wait(): lock wait + CHECK polling.
+    const bool hasDeadline = timeout != kNoTimeout;
+    const auto deadline = Clock::now() + timeout;
+    auto lock = lockBefore(deadline, hasDeadline);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(waitTimeoutMessage(prefixedKeys, timeout));
+    }
+    doWait(prefixedKeys, deadline, hasDeadline, timeout, true, "wait", lock);
 }
 
 void TCPStore::doWait(std::vector<std::string> keys,
-                      std::chrono::milliseconds timeout) {
-    // TODO: Should we revert to the original timeout at the end of the call?
-    client_->setTimeout(timeout);
+                      Clock::time_point deadline, bool hasDeadline,
+                      std::chrono::milliseconds budgetMs, bool waitStyle,
+                      const char *rpc,
+                      std::unique_lock<std::timed_mutex> &lock) {
+    // R03: bounded waits must not use the WAIT request. WAIT registers a
+    // server-side waiter and its STOP_WAITING reply is not correlated with a
+    // request id; a client that times out first leaves that late reply on the
+    // connection, where the next wait/get consumes it as its own response.
+    //
+    // Poll with CHECK instead: a synchronous request/response that registers
+    // no waiter. Every CHECK receive is bounded (min(remaining, 100 ms)): the
+    // peer may be alive but stalled, so no in-flight CHECK may outlive the
+    // caller's deadline. If a CHECK response times out, the connection is
+    // dirty (a late response may still arrive): close it immediately and never
+    // reuse it. If the overall deadline has not expired, reconnect and keep
+    // polling; when it expires throw "timed out" (never success). A normal
+    // between-checks deadline expiry leaves the healthy connection untouched.
+    //
+    // R4 Q05: after each COMPLETE CHECK request/response the connection lock
+    // is released before sleeping for the next poll and reacquired (bounded by
+    // `deadline`) before the next CHECK, so same-store writers can interleave
+    // with a long/infinite wait. The lock is NEVER released mid-frame: every
+    // send/receive stays inside the locked section.
+    constexpr auto kPollInterval = std::chrono::milliseconds(5);
+    constexpr auto kCheckSlice = std::chrono::milliseconds(100);
+    constexpr auto kReconnectTimeout = std::chrono::milliseconds(100);
 
-    detail::SendBuffer buffer(*client_, detail::QueryType::WAIT);
-    buffer.appendValue(keys.size());
-    for (const std::string &key : keys) {
-        buffer.appendString(key);
-    }
-    buffer.flush();
+    auto throwWaitTimeout = [&keys, budgetMs]() -> void {
+        throw std::runtime_error(waitTimeoutMessage(keys, budgetMs));
+    };
 
-    auto response = client_->receiveValue<detail::WaitResponseType>();
-    if (response != detail::WaitResponseType::STOP_WAITING) {
-        throw std::runtime_error("Stop_waiting response is expected");
+    // Reacquire activeOpLock_ after a between-polls sleep. First a
+    // non-blocking attempt: if the total deadline expired during the sleep
+    // this still lets the caller safely inspect/drop its own connection when
+    // no other thread owns it. Otherwise wait only as long as the remaining
+    // total deadline allows. Returns false when the lock could not be
+    // acquired (another thread owns the connection): callers must then not
+    // touch client_.
+    auto reacquire = [&]() -> bool {
+        if (lock.try_lock()) {
+            return true;
+        }
+        if (hasDeadline && Clock::now() >= deadline) {
+            return false;
+        }
+        lock = lockBefore(deadline, hasDeadline);
+        return lock.owns_lock();
+    };
+
+    while (true) {
+        if (hasDeadline && Clock::now() >= deadline) {
+            if (waitStyle) {
+                throwWaitTimeout();
+            }
+            // Explicit-timeout caller (get/get_bytes): a deadline expiry marks
+            // the connection unusable.
+            dropClientConnection();
+            throw std::runtime_error(deadlineExceededMessage(rpc, budgetMs));
+        }
+
+        std::chrono::milliseconds slice = kCheckSlice;
+        if (hasDeadline) {
+            const auto remaining
+                = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - Clock::now());
+            if (remaining < slice) {
+                slice = std::chrono::milliseconds(
+                    remaining.count() > 0 ? remaining.count() : 1);
+            }
+        }
+        Clock::time_point sliceDeadline = Clock::now() + slice;
+        if (hasDeadline && sliceDeadline > deadline) {
+            sliceDeadline = deadline;
+        }
+
+        const CheckStatus status = doCheckPrefixed(keys, sliceDeadline);
+        if (status == CheckStatus::Ready) {
+            if (hasDeadline && Clock::now() >= deadline) {
+                // Never report success after the caller's deadline.
+                if (waitStyle) {
+                    dropClientConnection();
+                    try {
+                        reconnectClient(kReconnectTimeout);
+                    } catch (...) {
+                    }
+                    throwWaitTimeout();
+                }
+                dropClientConnection();
+                throw std::runtime_error(
+                    deadlineExceededMessage(rpc, budgetMs));
+            }
+            return;
+        }
+
+        if (status == CheckStatus::NotReady) {
+            if (!hasDeadline) {
+                // timeout == kNoTimeout: keep polling until all keys exist.
+                // Release the connection between COMPLETE CHECK polls so
+                // writers on the same store can interleave, then reacquire
+                // (blocking) before the next CHECK.
+                lock.unlock();
+                std::this_thread::sleep_for(kPollInterval);
+                lock = lockBefore(deadline, false);
+                continue;
+            }
+            const Clock::time_point now = Clock::now();
+            if (now >= deadline) {
+                if (waitStyle) {
+                    // Healthy connection between checks: leave it untouched.
+                    throwWaitTimeout();
+                }
+                dropClientConnection();
+                throw std::runtime_error(
+                    deadlineExceededMessage(rpc, budgetMs));
+            }
+            const auto remaining
+                = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now);
+            // Sleep the poll interval, but never sleep past the deadline.
+            const auto sleepFor = remaining < kPollInterval
+                                      ? std::chrono::milliseconds(
+                                            remaining.count() > 0
+                                                ? remaining.count()
+                                                : 1)
+                                      : kPollInterval;
+            // R4 Q05: a complete NOT_READY response is on the wire: release
+            // the lock before sleeping so same-store writers can proceed.
+            lock.unlock();
+            std::this_thread::sleep_for(sleepFor);
+            if (!reacquire()) {
+                // Deadline expired while another thread held the connection:
+                // never touch that thread's connection. For explicit-timeout
+                // callers this is a lock-wait expiry, not a dirty response.
+                if (waitStyle) {
+                    throwWaitTimeout();
+                }
+                throw std::runtime_error(
+                    deadlineExceededLockMessage(rpc, budgetMs));
+            }
+            continue;
+        }
+
+        // CheckStatus::ResponseTimeout: a CHECK response may still arrive on
+        // this connection. Close it now so no later request can read it.
+        dropClientConnection();
+        const bool expired = hasDeadline && Clock::now() >= deadline;
+        if (expired) {
+            if (waitStyle) {
+                // Leave a clean connection behind when possible (best effort,
+                // bounded); failure leaves the store unusable, never dirty.
+                try {
+                    reconnectClient(kReconnectTimeout);
+                } catch (...) {
+                }
+                throwWaitTimeout();
+            }
+            throw std::runtime_error(deadlineExceededMessage(rpc, budgetMs));
+        }
+
+        // Overall budget remains: reconnect and keep polling. A peer that
+        // stays stalled keeps hitting the per-CHECK slice until the overall
+        // deadline above expires.
+        std::chrono::milliseconds connectBound = kReconnectTimeout;
+        if (hasDeadline) {
+            const auto remaining
+                = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - Clock::now());
+            if (remaining < connectBound) {
+                connectBound = std::chrono::milliseconds(
+                    remaining.count() > 0 ? remaining.count() : 1);
+            }
+        }
+        try {
+            reconnectClient(connectBound);
+        } catch (const std::exception &e) {
+            if (hasDeadline && Clock::now() >= deadline) {
+                if (waitStyle) {
+                    throwWaitTimeout();
+                }
+                throw std::runtime_error(
+                    deadlineExceededMessage(rpc, budgetMs));
+            }
+            throw std::runtime_error(sanitizeNonDeadlineError(
+                std::string("TCPStore CHECK response timeout; failed to "
+                            "reconnect: ")
+                + e.what()));
+        }
     }
 }
 
 void TCPStore::append(const std::string &key,
                       const std::vector<uint8_t> &data) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
-    detail::SendBuffer buffer(*client_, detail::QueryType::APPEND);
+    const std::lock_guard<std::timed_mutex> lock(activeOpLock_);
+    detail::TCPClient &client = requireClient();
+    detail::SendBuffer buffer(client, detail::QueryType::APPEND);
     buffer.appendString(keyPrefix_ + key);
     buffer.appendBytes(data);
     buffer.flush();
@@ -1273,35 +2265,57 @@ void TCPStore::append(const std::string &key,
 
 std::vector<std::vector<uint8_t>>
 TCPStore::multiGet(const std::vector<std::string> &keys) {
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
     std::vector<std::string> prefixedKeys;
     prefixedKeys.reserve(keys.size());
     for (const std::string &key : keys) {
         prefixedKeys.emplace_back(keyPrefix_ + key);
     }
-    doWait(prefixedKeys, timeout_);
-
-    detail::SendBuffer buffer(*client_, detail::QueryType::MULTI_GET);
-    buffer.appendValue(keys.size());
-    for (auto &key : prefixedKeys) {
-        buffer.appendString(key);
+    const bool hasWaitDeadline = timeout_ != kNoTimeout && timeout_.count() > 0;
+    const auto waitBudget
+        = hasWaitDeadline ? timeout_ : std::chrono::milliseconds(0);
+    const auto waitDeadline = Clock::now() + waitBudget;
+    auto lock = lockBefore(waitDeadline, hasWaitDeadline);
+    if (!lock.owns_lock()) {
+        throw std::runtime_error(
+            waitTimeoutMessage(prefixedKeys, waitBudget));
     }
-    buffer.flush();
+    doWait(prefixedKeys, waitDeadline, hasWaitDeadline, waitBudget, true,
+           "wait", lock);
 
-    std::vector<std::vector<uint8_t>> result;
-    result.reserve(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        result.emplace_back(client_->receiveBits());
-    }
-    return result;
+    const auto recvBudget = defaultReceiveTimeout();
+    const auto recvDeadline = Clock::now() + recvBudget;
+    return runBoundedRpc(
+        "MULTI_GET", recvDeadline, true, recvBudget,
+        [&]() {
+            detail::TCPClient &client = requireClient();
+            detail::SendBuffer buffer(client, detail::QueryType::MULTI_GET,
+                                      recvDeadline, true);
+            buffer.appendValue(keys.size());
+            for (auto &key : prefixedKeys) {
+                buffer.appendString(key);
+            }
+            buffer.flush();
+
+            std::vector<std::vector<uint8_t>> result;
+            result.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                std::vector<std::uint8_t> item;
+                if (!client.receiveBitsUntil(item, recvDeadline, true)) {
+                    throw detail::DeadlineExceeded();
+                }
+                result.emplace_back(std::move(item));
+            }
+            return result;
+        });
 }
 
 void TCPStore::multiSet(const std::vector<std::string> &keys,
                         const std::vector<std::vector<uint8_t>> &values) {
     assert(keys.size() == values.size());
-    const std::lock_guard<std::mutex> lock(activeOpLock_);
+    const std::lock_guard<std::timed_mutex> lock(activeOpLock_);
 
-    detail::SendBuffer buffer(*client_, detail::QueryType::MULTI_SET);
+    detail::TCPClient &client = requireClient();
+    detail::SendBuffer buffer(client, detail::QueryType::MULTI_SET);
     buffer.appendValue<std::int64_t>(keys.size());
     for (int i = 0; i < keys.size(); i++) {
         buffer.appendString(keyPrefix_ + keys[i]);
@@ -1313,15 +2327,24 @@ void TCPStore::multiSet(const std::vector<std::string> &keys,
 bool TCPStore::hasExtendedApi() const { return true; }
 
 void TCPStore::set(const std::string &key, const std::vector<char> &data) {
+    set(key, data, defaultReceiveTimeout());
+}
+
+void TCPStore::set(const std::string &key, const std::vector<char> &data,
+                   const std::chrono::milliseconds &timeout) {
     std::vector<uint8_t> dataSet(data.begin(), data.end());
-    setTCP(key, dataSet);
+    setTCP(key, dataSet, timeout);
 }
 
 std::vector<char> TCPStore::get(const std::string &key) {
-    wait({key});
-    std::vector<uint8_t> dataUint8Get = getTCP(key);
-    std::vector<char> dataCharGet(dataUint8Get.begin(), dataUint8Get.end());
-    return dataCharGet;
+    std::vector<uint8_t> data = getTCP(key);
+    return std::vector<char>(data.begin(), data.end());
+}
+
+std::vector<char> TCPStore::get(const std::string &key,
+                                const std::chrono::milliseconds &timeout) {
+    std::vector<uint8_t> data = getTCP(key, timeout);
+    return std::vector<char>(data.begin(), data.end());
 }
 
 }  // namespace xoscar
