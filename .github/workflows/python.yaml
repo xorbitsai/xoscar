@@ -110,6 +110,12 @@ jobs:
           - { os: windows-latest, python-version: "3.12"}
           - { os: windows-latest, python-version: "3.13"}
         include:
+          # gpu-t4 is a single T4 with NCCL 2.22.3.  It runs NIXL and the
+          # cuda-marked tests; the real collective NCCL GPU tests runtime-skip
+          # there (they need >= 2 GPUs, or NCCL >= 2.32 with the explicit
+          # NCCL_MULTI_RANK_GPU_ENABLE single-GPU emulation recipe).  They stay
+          # in the bounded dedicated step below so a future multi-GPU runner
+          # can exercise them under hard timeouts.
           - { os: gpu-t4, module: gpu, python-version: "3.12"}
 
     steps:
@@ -191,8 +197,43 @@ jobs:
             --cov-config=setup.cfg --cov-report=xml --cov=xoscar xoscar
         else
           conda activate ${{ env.CONDA_ENV }}
-          pytest -s -v -m "cuda or nixl" --cov-config=setup.cfg --cov-report=xml --cov=xoscar
+          # The `cuda` selector picks up all GPU-marked tests.  CPU-only
+          # collective mock/validation tests carry no `cuda` mark and run in
+          # the `xoscar` job above.  `nixl` tests remain selected as before.
+          # The real collective NCCL GPU tests (test_nccl_gpu.py) are excluded
+          # here and run in the dedicated bounded step below; on gpu-t4
+          # (1x T4, NCCL 2.22.3) they runtime-skip with a concrete reason since
+          # multi-rank NCCL needs >= 2 GPUs or NCCL >= 2.32 for explicit
+          # single-GPU emulation, so this is not multi-GPU evidence yet.
+          pytest -s -v -m "cuda or nixl" --timeout=500 \
+            --ignore=xoscar/collective/tests/test_nccl_gpu.py \
+            --cov-config=setup.cfg --cov-report=xml --cov=xoscar
         fi
+      working-directory: ./python
+
+    - name: Test collective NCCL GPU suite (bounded)
+      if: ${{ matrix.module == 'gpu' }}
+      timeout-minutes: 12
+      env:
+        MODULE: ${{ matrix.module }}
+        # In-test process watchdog budget: actor-pool subprocesses are killed
+        # if a blocking NCCL init/collective hangs, so the job cannot stay
+        # stuck in native code.  pytest-timeout is the outer per-test guard and
+        # the step timeout-minutes is the final job-level guard.
+        XOSCAR_NCCL_GPU_TEST_TIMEOUT: "240"
+        XOSCAR_NCCL_GPU_STARTUP_TIMEOUT: "90"
+      run: |
+        conda activate ${{ env.CONDA_ENV }}
+        # Dedicated bounded run for the real collective NCCL GPU tests.  The
+        # current gpu-t4 runner has a single T4 and NCCL 2.22.3: every test
+        # runtime-skips with an explicit "needs >= 2 CUDA devices ... or NCCL
+        # >= 2.32 (NCCL_MULTI_RANK_GPU_ENABLE)" reason.  They only execute on a
+        # multi-GPU runner or once NCCL >= 2.32 is installed; do not count the
+        # skip as multi-GPU or GPU-performance evidence.  Coverage is appended
+        # to the report from the main GPU run.
+        python -m pytest -s -v -m "cuda" --timeout=300 --timeout-method=signal \
+          --cov-config=setup.cfg --cov-report=xml --cov=xoscar --cov-append \
+          xoscar/collective/tests/test_nccl_gpu.py
       working-directory: ./python
 
     - name: Test minimum NIXL version
