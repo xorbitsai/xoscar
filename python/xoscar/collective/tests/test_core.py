@@ -20,7 +20,6 @@ import pytest
 
 from ... import Actor, ActorRefType, actor_ref, create_actor_pool, get_pool_config
 from ...context import get_context
-from ...tests.core import require_unix
 from ...utils import is_linux
 from ..common import (
     RANK_ADDRESS_ENV_KEY,
@@ -41,6 +40,8 @@ from ..core import (
     scatter,
 )
 from ..process_group import ProcessGroup
+
+pytestmark = pytest.mark.collective
 
 
 class WorkerActor(Actor):
@@ -135,14 +136,28 @@ class WorkerActor(Actor):
     async def test_scatter(self):
         _group = [1, 2]
         root = 0
+        group_size = len(_group)
+        chunk = 2
         if self._rank == _group[root]:
-            sendbuf1 = np.array([10, 11], dtype=np.int32)
-            sendbuf2 = np.array([12, 13], dtype=np.int32)
+            # Guard-backed views (backing allocation = P * N elements).
+            # Pre-fix ProcessGroupGloo.scatter forwarded sum(slice sizes) as
+            # the per-slice size, so old code reads/writes P * N elements for
+            # an N-element slice.  The oversized backing keeps that legacy
+            # path memory-safe on baseline; only the payload region (first N
+            # elements) is asserted by this portability test.  The T01 guard
+            # regression lives in test_pygloo_cross_platform.py.
+            backings = []
+            for i in range(group_size):
+                backing = np.full((group_size * chunk,), 900 + i * 10, dtype=np.int32)
+                backing[:chunk] = 10 + i * 2 + np.arange(chunk, dtype=np.int32)
+                backings.append(backing)
+            send_list = [backing[:chunk] for backing in backings]
         else:
-            sendbuf1 = np.zeros((2,), dtype=np.int32)
-            sendbuf2 = np.zeros((2,), dtype=np.int32)
-        recvbuf = np.zeros((2,), dtype=np.int32)
-        send_list = [sendbuf1, sendbuf2]
+            # Legacy placeholder list; non-root send data is ignored by the
+            # fixed implementation (and by Gloo itself on baseline).
+            send_list = [np.zeros((chunk,), dtype=np.int32) for _ in range(group_size)]
+        recv_backing = np.zeros((group_size * chunk,), dtype=np.int32)
+        recvbuf = recv_backing[:chunk]
         group = await new_group(_group)
         if group is not None:
             await scatter(send_list, recvbuf, group_name=group, root=root)
@@ -199,15 +214,14 @@ class WorkerActor(Actor):
 
 
 @pytest.mark.asyncio
-@require_unix
-async def test_collective():
+async def test_collective(unused_tcp_port):
     pool = await create_actor_pool(
         "127.0.0.1",
         n_process=3,
         envs=[
             {
                 RENDEZVOUS_MASTER_IP_ENV_KEY: "127.0.0.1",
-                RENDEZVOUS_MASTER_PORT_ENV_KEY: "25001",
+                RENDEZVOUS_MASTER_PORT_ENV_KEY: str(unused_tcp_port),
             }
         ]
         * 3,
@@ -234,7 +248,6 @@ async def test_collective():
 
 
 @pytest.mark.asyncio
-@require_unix
 async def test_collective_without_env():
     pool = await create_actor_pool(
         "127.0.0.1",
