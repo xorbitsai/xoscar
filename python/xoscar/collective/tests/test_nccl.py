@@ -91,7 +91,7 @@ class NcclWorkerActor(Actor):
         self._use_device()
         _group = [0, 1]
         group = await new_group(_group)
-        # T12: explicit non-blocking stream with CUDA event dependencies:
+        # explicit non-blocking stream with CUDA event dependencies:
         # producer stream -> ev_in -> communication stream -> ev_out -> consumer.
         prod = cp.cuda.Stream(non_blocking=True)
         comm = cp.cuda.Stream(non_blocking=True)
@@ -242,7 +242,7 @@ class NcclWorkerActor(Actor):
 @pytest.mark.asyncio
 @require_cupy
 async def test_collective():
-    """Two-rank NCCL actor suite (T19: runnable, runtime capability gated).
+    """Two-rank NCCL actor suite (requires a supported CUDA runtime).
 
     Uses devices 0/1 on a >=2-GPU host, or a single GPU (all ranks device 0)
     with NCCL >= 2.32 ``NCCL_MULTI_RANK_GPU_ENABLE=1``.  Skips with an explicit

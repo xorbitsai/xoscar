@@ -11,22 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression test for the sixth review.
+"""A retry of an abort may observe a commit published by the coordinator.
 
-A member that retries its atomic abort after a failed first compare_set can
-win the retry CAS with a commit decision published by the coordinator.  That
-commit must be validated against the member's own join request id and then
-follow the normal execute/ACK/release path.  The lint refactor renamed the
-member-side ``joins`` variables; this path still built a local ``joins`` while
-reading the uninitialized ``commit_joins`` and raised UnboundLocalError.
-"""
+The member must validate its join request ID and complete the same
+execute, acknowledge and release sequence as the coordinator."""
 from __future__ import annotations
 
 import contextlib
 import threading
 
+from .test_group_concurrency import _run_capture
 from .test_nccl_mock import make_cluster
-from .test_review_r2_fixes import _run_capture
 
 
 def test_retry_abort_observes_commit():

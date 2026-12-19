@@ -15,13 +15,13 @@ implementation:
   parameters are keyword-only / appended, per the project compatibility rules).
 * ``scatter`` at the binding level has always taken the per-slice element
   count, so the same buffers are safe and correct on both baseline and fixed
-  builds.  The *ProcessGroup* scatter bug (T01) is exercised separately with
+  builds.  The *ProcessGroup* scatter bug is exercised separately with
   guard-backed allocations as a hard regression gate: it fails safely on the
   pre-fix baseline and must pass once the fix lands.  It is not marked
   ``xfail``/``skip``, so a regression (wrong payload, overwritten guard, child
   process error or timeout) makes pytest fail; the baseline reproduction lives
   in the independent notes script, not in this test.
-* ``allgatherv`` with explicit per-rank counts (T17a) is feature-detected and
+* ``allgatherv`` with explicit per-rank counts is feature-detected and
   skipped with a concrete reason on builds that do not expose the overload.
 """
 
@@ -44,7 +44,7 @@ pytestmark = [
 ]
 
 _HAS_REDUCE_SCATTER = IS_LINUX and hasattr(xp, "reduce_scatter")
-#: Whether the binding exposes the T17a counts overload for allgatherv.
+#: Whether the binding exposes the counts overload for allgatherv.
 _HAS_ALLGATHERV_COUNTS = "counts" in (getattr(xp.allgatherv, "__doc__", "") or "")
 
 
@@ -64,8 +64,7 @@ def worker_allreduce_and_barrier(rank, port):
     base = np.arange(n, dtype=np.int32) + 1
     send = base * (rank + 1)
     expected = base * 3
-    # ``UNSPECIFIED`` is only exported as a pybind enum value after T17b on
-    # some builds; feature-detect it so this test runs on baseline and fixed.
+    # ``UNSPECIFIED`` is absent from some versions of the bindings.
     algorithm_names = [
         name
         for name in ("RING", "BCUBE", "UNSPECIFIED")
@@ -244,14 +243,14 @@ def worker_alltoall_allgatherv(rank, port):
 
 
 def worker_allgatherv_counts(rank, port):
-    """3 ranks: explicit per-rank counts [1, 2, 3] (T17a)."""
+    """3 ranks: explicit per-rank counts [1, 2, 3]."""
     r = make_gloo_context(rank, 3, port=port, timeout=40.0)
     counts = [1, 2, 3]
     total = sum(counts)
     local = counts[rank]
     send = (rank + 1) * 10 + np.arange(local, dtype=np.int32)
     recv = np.full(total, -1, dtype=np.int32)
-    # T17a binding contract: with explicit ``counts``, ``size`` is the local
+    # Binding contract: with explicit ``counts``, ``size`` is the local
     # send element count (== counts[rank]); recv receives sum(counts).
     xp.allgatherv(
         r.context, send.ctypes.data, recv.ctypes.data, local, _dt(), 0, counts
@@ -290,7 +289,7 @@ def worker_reduce_scatter(rank, port):
 
 
 def worker_process_group_scatter_guards(rank, port):
-    """T01 safe reproduction through ProcessGroupGloo with guard-backed views.
+    """Verify ProcessGroupGloo scatter with guard-backed views.
 
     Every send slice and the receive buffer are views of larger allocations, so
     the pre-fix implementation (which forwards ``sum(slice sizes)`` as the
@@ -364,7 +363,7 @@ def test_alltoall_and_allgatherv_equal():
 
 @pytest.mark.skipif(
     not _HAS_ALLGATHERV_COUNTS,
-    reason="allgatherv counts overload not exposed by this build (T17a)",
+    reason="allgatherv counts overload not exposed by this build",
 )
 def test_allgatherv_with_counts():
     run_ranks(worker_allgatherv_counts, 3, timeout=60.0)
@@ -378,8 +377,8 @@ def test_reduce_scatter_unequal_counts_linux():
     run_ranks(worker_reduce_scatter, 3, timeout=60.0)
 
 
-def test_process_group_scatter_guards_t01():
-    """T01 regression gate: the fixed ProcessGroup scatter must keep guards intact.
+def test_process_group_scatter_preserves_buffer_guards():
+    """The ProcessGroup scatter must keep guards intact.
 
     Guard-backed views make the historical over-transfer memory-safe while the
     assertion still fails hard if the per-slice count regression returns.

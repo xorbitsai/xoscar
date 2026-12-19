@@ -144,7 +144,7 @@ class WorkerActor(Actor):
             # the per-slice size, so old code reads/writes P * N elements for
             # an N-element slice.  The oversized backing keeps that legacy
             # path memory-safe on baseline; only the payload region (first N
-            # elements) is asserted by this portability test.  The T01 guard
+            # elements) is asserted by this portability test.  The scatter guard
             # regression lives in test_pygloo_cross_platform.py.
             backings = []
             for i in range(group_size):

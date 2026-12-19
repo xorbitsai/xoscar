@@ -18,14 +18,8 @@ a fake CuPy module + recording communicator adapter + in-memory host store are
 injected, and real C++ TCPStore subprocesses cover the store/ID exchange
 protocol.  No test in this file is skipped when CuPy is absent.
 
-Covered: T05 (session nonce, store keys, ID codec, group identity, peers,
-generation, missing-member timeout, default/subgroup IDs), T06 (single-call
-broadcast, no compare/copy), T09 (scatter list/block pointers, no concatenate,
-non-root recv only), T10 (all 8 ops through the same adapter path for default
-and subgroups), T12 (stream resolution/device context/lifecycle), T13 (equal
-counts for NCCL reduce_scatter), T14 (alltoall pointers/native-vs-grouped/
-group exception safety), T15 (close/destroy/failure/reuse), NCCL parts of
-T04/T17d, and NCCL allreduce algorithm behaviour (T07).
+Covers session identity, peer ranks, communicator setup, collective
+dispatch, stream ownership, error handling and resource cleanup.
 """
 from __future__ import annotations
 
@@ -185,7 +179,7 @@ def make_cluster(count, *, timeout=5.0):
 
 def session_default(monkeypatch, ranks):
     """Create default groups through the session for all MockRanks (in rank order)."""
-    # F05: group creation now has a blocking readiness handshake (rank 0 waits
+    # group creation now has a blocking readiness handshake (rank 0 waits
     # for every member's ack before `go`), so members must be created
     # concurrently like real processes rather than one after another.
     ordered = sorted(ranks, key=lambda e: e.rank)
@@ -210,7 +204,7 @@ def session_subgroup(monkeypatch, ranks, member_ranks):
 
 def _run_concurrent(functions, timeout=30.0):
     """Run thunks on threads and return results in order (real processes are
-    concurrent; the F05 readiness protocol requires members to run together)."""
+    concurrent; the group readiness protocol requires members to run together)."""
     results = [None] * len(functions)
     errors = []
 
@@ -236,7 +230,7 @@ def _run_concurrent(functions, timeout=30.0):
     if errors:
         index, exc, tb = errors[0]
         raise AssertionError(
-            f"mock group creation failed at index {index}:\n{tb}"
+            f"mock group creation failed at index {index}\n{tb}"
         ) from exc
     return results
 
@@ -263,7 +257,7 @@ def nccl_events(recorder, name):
 
 
 # ---------------------------------------------------------------------------
-# T05 — unique-ID codec
+# unique-ID codec
 # ---------------------------------------------------------------------------
 def test_nccl_id_codec_roundtrip_negative_and_zero_bytes():
     raw = bytes([0, 1, 2, 127, 128, 129, 200, 254, 255] + [0] * 119)
@@ -331,7 +325,7 @@ def test_nccl_id_codec_rejects_bad_types_and_ranges():
 
 
 # ---------------------------------------------------------------------------
-# T05/T10 — NCCLCommunicatorAdapter (fake NCCL module, real adapter code)
+# NCCLCommunicatorAdapter (fake NCCL module, real adapter code)
 # ---------------------------------------------------------------------------
 def test_adapter_uses_bytes_id_and_lazy_dtype_op_mapping():
     rec = Recorder()
@@ -506,7 +500,7 @@ def test_adapter_close_abort_and_idempotence():
 
 
 # ---------------------------------------------------------------------------
-# T05/T15 — session store shim, nonce, missing-member timeout
+# session store shim, nonce, missing-member timeout
 # ---------------------------------------------------------------------------
 def test_session_store_shim_baseline_and_native_bytes():
     # baseline 08f5771 shim: set(list-of-1-char-str) / get -> 1-char strings
@@ -593,11 +587,11 @@ def test_session_missing_nonce_times_out_with_key_and_timeout():
 
 
 # ---------------------------------------------------------------------------
-# T05 — default & subgroup ID exchange over the host store
+# default & subgroup ID exchange over the host store
 # ---------------------------------------------------------------------------
 def test_default_group_id_exchange_and_store_keys():
     ranks, store = make_cluster(2)
-    # Members must be created concurrently: F05's readiness handshake makes
+    # Members must be created concurrently: the readiness handshake makes
     # group rank 0 wait for every other member's ack before publishing `go`.
     pg_map = session_default(None, ranks)
     for env in ranks:
@@ -818,7 +812,7 @@ def test_failed_group_attempt_consumes_generation_and_retry_uses_new_uid():
     prefix = f"xoscar/{nonce}/nccl/{fp}/t"
     token_key = f"xoscar/{nonce}/attempt/nccl/{fp}/current_token"
 
-    # Both members fail on their first NCCL communicator construction.  F05:
+    # Both members fail on their first NCCL communicator construction.
     # both must attempt concurrently so the readiness handshake completes
     # before the communicator is created.
     def make_flaky(env):
@@ -900,7 +894,7 @@ def test_failed_group_attempt_consumes_generation_and_retry_uses_new_uid():
 
 
 def test_import_works_with_cupy_present_but_nccl_missing(tmp_path):
-    """T10: CuPy installed without a usable NCCL must not break import; error is clear."""
+    """CuPy installed without a usable NCCL must not break import; error is clear."""
     stub = tmp_path / "cupy"
     stub.mkdir()
     (stub / "__init__.py").write_text(
@@ -957,7 +951,7 @@ def test_import_works_with_cupy_present_but_nccl_missing(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# T06/T10/T12/T13/T14 — unified NCCL data path (single rank recording)
+# unified NCCL data path (single rank recording)
 # ---------------------------------------------------------------------------
 def make_single(monkeypatch=None, **adapter_opts):
     ranks, store = make_cluster(1)
@@ -978,7 +972,7 @@ def make_cluster_pg(world, target_rank, *, timeout=5.0, **adapter_opts):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_all_nine_dtypes_flow_through_nccl_data_path(dtype):
-    """T17d: all nine supported dtypes are accepted by the NCCL path."""
+    """All nine supported dtypes are accepted by the NCCL path."""
     env, pg, adapter, rec = make_single()
     send = env.arr((6,), dtype, ptr=0x1000)
     recv = env.arr((6,), dtype, ptr=0x2000)
@@ -1015,7 +1009,7 @@ def test_allreduce_records_operands_stream_and_null_stream(monkeypatch):
     # async enqueue: no stream/device synchronize on the hot path
     assert stream.sync_calls == 0
     assert "device_synchronize" not in env.recorder.kinds()
-    # F03/F04: tracked via a per-stream completion Event (not a permanent
+    # tracked via a per-stream completion Event (not a permanent
     # strong reference to every historical Stream); close polls the event and
     # never calls stream.synchronize().
     assert any(s is stream for s, _ev in pg._pending_streams.values())
@@ -1070,7 +1064,7 @@ def test_broadcast_single_call_no_compare_no_copy(monkeypatch):
     assert calls[0]["recv_ptr"] == 0x2000
     assert calls[0]["count"] == 8 and calls[0]["root"] == 0
     assert calls[0]["stream_ptr"] == 0
-    # T06: no element-wise comparison, no D2H bool scalar, no copy
+    # no element-wise comparison, no D2H bool scalar, no copy
     assert rec.of("memcpy") == []
     assert env.recorder.memcpy_calls == []
     assert env.recorder.of("device_synchronize") == []
@@ -1392,7 +1386,7 @@ def test_alltoall_multi_dimensional_and_validation():
         pg.alltoall(
             env.arr((6,), np.float32, ptr=0x3000), env.arr((6,), np.int32, ptr=0x4000)
         )
-    with pytest.raises(TypeError):  # complex not supported (T17d)
+    with pytest.raises(TypeError):  # complex not supported
         pg.alltoall(
             env.arr((6,), np.complex64, ptr=0x3000),
             env.arr((6,), np.complex64, ptr=0x4000),
@@ -1557,7 +1551,7 @@ def test_nccl_argument_policy_errors_before_enqueue():
     assert len(rec.of("all_reduce")) == 2
     rec.clear()
 
-    # allreduce algorithm policy (T07 for NCCL)
+    # allreduce algorithm policy (NCCL)
     with pytest.raises(NotImplementedError, match="BCUBE"):
         pg.allreduce(s, r, algorithm=AllReduceAlgorithm.BCUBE)
     with pytest.raises(TypeError):
@@ -1617,7 +1611,7 @@ def test_nccl_argument_policy_errors_before_enqueue():
 
 
 def test_eight_ops_default_and_subgroup_use_same_adapter_path():
-    """T10/T05: same op implementations for default and non-prefix subgroup."""
+    """Same op implementations for default and non-prefix subgroup."""
     # world=4; default group ranks 0..3; subgroup global_ranks=[1,3] (2 ranks).
     ranks, store = make_cluster(4, timeout=2.0)
     # Build the two PGs per participant explicitly with RecordingAdapters.
@@ -1798,7 +1792,7 @@ def test_eight_ops_default_and_subgroup_use_same_adapter_path():
 
 
 # ---------------------------------------------------------------------------
-# T15 — standalone/direct PG ownership, close, reuse
+# standalone/direct PG ownership, close, reuse
 # ---------------------------------------------------------------------------
 def test_direct_nccl_pg_owns_standalone_session_and_close_releases_port(tmp_path):
     """A directly constructed ProcessGroupNCCL owns its session/store; close frees it."""
@@ -2086,7 +2080,7 @@ def _run_exchange_workers(world, scenario, timeout=240):
         f"exitcodes={[p.exitcode for p in procs]}"
     )
     for r, res in results.items():
-        assert res.get("ok"), f"rank {r} failed:\n{res.get('traceback')}"
+        assert res.get("ok"), f"rank {r} failed\n{res.get('traceback')}"
     return results
 
 
@@ -2122,7 +2116,7 @@ def test_real_tcpstore_2rank_default_id_exchange():
         if k.startswith(f"xoscar/{nonce}/nccl/{fp}/t")
     )
     tprefix = f"xoscar/{nonce}/nccl/{fp}/t{token_s}/"
-    # R01/R02: coordinator writes token/meta/join0/ID/decision; member writes
+    # coordinator writes token/meta/join0/ID/decision; member writes
     # only its unique join request and reads token/meta/ID/decision via non-
     # blocking checks + byte reads (no ready/go keys, no timed wait on keys).
     for key in (

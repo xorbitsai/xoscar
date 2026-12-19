@@ -11,30 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for the 2026-12-18 code-review findings (F01-F08, F11).
+"""Process group creation, resource ownership and teardown.
 
-These tests exercise the protocol/lifecycle fixes directly:
-
-* F01 Gloo subgroup re-creation uses an attempt-token prefix (old generation
-  addresses can never be read), with delayed root / delayed non-root.
-* F02 closing drains already-accepted executor work, rejects new work from
-  other threads, keeps a timed-out PG/session retryable and runs destroy off
-  the actor event loop.
-* F03 NCCL close polls per-stream Events under a shared deadline (never falls
-  back to an unbounded ``stream.synchronize``), aborts on failure and can be
-  retried.
-* F04 CuPy null/PTDS streams (``device_id == -1``) are accepted; every op runs
-  inside the group device context and restores the previous device; completed
-  stream/event references are pruned.
-* F05 bounded member-readiness protocol: root-first, non-root-first, missing
-  member, failed attempt + retry with diverged local generations, stale old
-  attempt keys ignored.
-* F06 Gloo reduce_scatter INT_MAX byte bound arithmetic (no huge buffers).
-* F07 unaligned NumPy views and incomplete/read-only CUDA array interfaces are
-  rejected before any native call.
-* F08 sub-second TCPStore timeout precision, per-group timeout override and
-  default-group precedence.
-"""
+Cover Gloo subgroup recreation, NCCL readiness and stream lifetimes,
+draining accepted work, retrying a timed-out close, buffer validation
+and timeout propagation."""
 from __future__ import annotations
 
 import asyncio
@@ -64,9 +45,9 @@ from .test_nccl_mock import (
 
 
 # ---------------------------------------------------------------------------
-# F01 — Gloo subgroup re-creation (attempt-token rendezvous prefix)
+# Gloo subgroup re-creation (attempt-token rendezvous prefix)
 # ---------------------------------------------------------------------------
-def _f01_worker(rank, port):
+def _subgroup_recreation_worker(rank, port):
     from xoscar.collective.session import CollectiveSession
 
     session = CollectiveSession(
@@ -80,7 +61,7 @@ def _f01_worker(rank, port):
     try:
         default = session.create_default_group()
         fp = member_fingerprint((0, 1))
-        cache = f"gloo:{fp}"
+        cache = "gloo:" + fp
         seen_tokens = []
         for cycle in range(3):
             # cycle 1: coordinator (group rank 0 = global 0) is delayed;
@@ -122,15 +103,17 @@ def _f01_worker(rank, port):
         session.close(timeout=5.0)
 
 
-def test_f01_gloo_subgroup_recreate_uses_fresh_attempt_token_both_delays():
-    result = run_ranks(_f01_worker, 3, timeout=90.0, label="review-f01-gloo")
+def test_gloo_subgroup_recreate_uses_fresh_attempt_token_both_delays():
+    result = run_ranks(
+        _subgroup_recreation_worker, 3, timeout=90.0, label="gloo-subgroup-recreation"
+    )
     assert result.ok and result.exitcodes == [0, 0, 0]
 
 
 # ---------------------------------------------------------------------------
-# F02 — draining accepted work, timeout/retry, off-loop destroy
+# draining accepted work, timeout/retry, off-loop destroy
 # ---------------------------------------------------------------------------
-def test_f02_gloo_drop_drains_queued_work_timeout_retry_and_port_reuse():
+def test_gloo_drop_drains_queued_work_timeout_retry_and_port_reuse():
     port = find_free_port()
     session = CollectiveSession(
         master_ip="127.0.0.1",
@@ -208,7 +191,7 @@ def test_f02_gloo_drop_drains_queued_work_timeout_retry_and_port_reuse():
             session.close(timeout=2.0)
 
 
-def test_f02_full_session_close_timeout_keeps_retryable_state_and_ports():
+def test_full_session_close_timeout_keeps_retryable_state_and_ports():
     port = find_free_port()
     session = CollectiveSession(
         master_ip="127.0.0.1",
@@ -271,7 +254,7 @@ def test_f02_full_session_close_timeout_keeps_retryable_state_and_ports():
 
 
 # ---------------------------------------------------------------------------
-# F03/F04 — NCCL stream events, bounded close, null stream & device context
+# NCCL stream events, bounded close, null stream & device context
 # ---------------------------------------------------------------------------
 def _make_event_mock_cluster(count, *, timeout=1.0, **event_opts):
     ranks, store = make_cluster(count, timeout=timeout)
@@ -288,7 +271,7 @@ def _basic_nccl_buffers(env):
     return send, recv
 
 
-def test_f03_close_timeout_polls_done_aborts_and_retries(monkeypatch):
+def test_close_timeout_polls_done_aborts_and_retries(monkeypatch):
     ranks, store = _make_event_mock_cluster(1, events_complete=False)
     env = ranks[0]
     monkeypatch.setattr(collective_utils, "cupy", env.cupy)
@@ -331,7 +314,7 @@ def test_f03_close_timeout_polls_done_aborts_and_retries(monkeypatch):
                 pass
 
 
-def test_f03_event_query_failure_marks_group_failed_and_bounds_close():
+def test_event_query_failure_marks_group_failed_and_bounds_close():
     ranks, store = _make_event_mock_cluster(1, event_query_raises=True)
     env = ranks[0]
     try:
@@ -357,7 +340,7 @@ def test_f03_event_query_failure_marks_group_failed_and_bounds_close():
                 pass
 
 
-def test_f03_stream_close_uses_one_shared_deadline_across_events_and_groups():
+def test_stream_close_uses_one_shared_deadline_across_events_and_groups():
     ranks, store = _make_event_mock_cluster(3, timeout=2.0, events_complete=False)
     try:
         # default group for all 3 ranks + subgroup [0, 1] (events never complete)
@@ -411,7 +394,7 @@ def test_f03_stream_close_uses_one_shared_deadline_across_events_and_groups():
                     pass
 
 
-def test_f04_null_ptds_stream_accepted_device_context_and_pruned_streams(monkeypatch):
+def test_null_ptds_stream_accepted_device_context_and_pruned_streams(monkeypatch):
     store = RecordingStore(FakeStore())
     env = MockRank(0, 1, store, device_id=1, timeout=5.0)
     monkeypatch.setattr(collective_utils, "cupy", env.cupy)
@@ -479,9 +462,9 @@ def test_f04_null_ptds_stream_accepted_device_context_and_pruned_streams(monkeyp
 
 
 # ---------------------------------------------------------------------------
-# F05 — bounded member-readiness protocol / retries / stale messages
+# bounded member-readiness protocol / retries / stale messages
 # ---------------------------------------------------------------------------
-def test_f05_root_first_and_nonroot_first():
+def test_nccl_group_creation_with_either_member_starting_first():
     for root_delay, nonroot_delay in ((0.25, 0.0), (0.0, 0.25)):
         ranks, store = make_cluster(2, timeout=2.0)
         try:
@@ -501,7 +484,7 @@ def test_f05_root_first_and_nonroot_first():
             assert pg0 is ranks[0].session.get("default")
             assert pg1 is ranks[1].session.get("default")
             assert pg0.adapter.comm_id == pg1.adapter.comm_id
-            # R01/R02: every member has a unique join request; the single
+            # every member has a unique join request; the single
             # decision is `commit` and includes both request ids.
             nonce = ranks[0].session.nonce
             fp = member_fingerprint((0, 1))
@@ -531,7 +514,7 @@ def test_f05_root_first_and_nonroot_first():
                     pass
 
 
-def test_f05_missing_nonroot_fails_before_native_init_then_all_members_retry():
+def test_missing_nonroot_fails_before_native_init_then_all_members_retry():
     ranks, store = make_cluster(3, timeout=0.3)
     name = group_name_for("nccl", (1, 2))
     try:
@@ -592,7 +575,7 @@ def test_f05_missing_nonroot_fails_before_native_init_then_all_members_retry():
                 pass
 
 
-def test_f05_nonroot_first_timeout_then_retry_with_diverged_generations():
+def test_nonroot_first_timeout_then_retry_with_diverged_generations():
     ranks, store = make_cluster(3, timeout=0.3)
     name = group_name_for("nccl", (1, 2))
     try:
@@ -638,7 +621,7 @@ def test_f05_nonroot_first_timeout_then_retry_with_diverged_generations():
                 pass
 
 
-def test_f05_recreated_nccl_group_ignores_stale_old_attempt_keys():
+def test_recreated_nccl_group_ignores_stale_old_attempt_keys():
     ranks, store = make_cluster(2, timeout=2.0)
     try:
         session_default(None, ranks)
@@ -655,7 +638,7 @@ def test_f05_recreated_nccl_group_ignores_stale_old_attempt_keys():
         for env in ranks:
             assert env.session.drop("default", timeout=1.0) is True
         assert "default" not in ranks[0].session._groups
-        # Q06: old attempt records remain until every member consumed the
+        # old attempt records remain until every member consumed the
         # terminal decision; the new attempt starts by pruning them.  On
         # re-creation the non-root member must still wait for a NEW token; the
         # root is delayed so a buggy implementation would read stale old ID/go.
@@ -679,7 +662,7 @@ def test_f05_recreated_nccl_group_ignores_stale_old_attempt_keys():
         assert new_token != old_token
         assert new_id != old_id
         assert new_pg.adapter.comm_id == ranks[1].session.get("default").adapter.comm_id
-        # Q06 bounded retention: all members wrote done/<rank> for the old
+        # All members wrote done/<rank> for the old
         # attempt, so starting the new attempt prunes the whole old attempt
         # prefix (old records may not be kept forever, and must never be
         # overwritten/reused as current records).
@@ -701,7 +684,7 @@ def test_f05_recreated_nccl_group_ignores_stale_old_attempt_keys():
 
 
 # ---------------------------------------------------------------------------
-# F06 — reduce_scatter INT_MAX byte bound (pure arithmetic, no huge buffers)
+# reduce_scatter INT_MAX byte bound (pure arithmetic, no huge buffers)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "dtype,itemsize",
@@ -717,7 +700,7 @@ def test_f05_recreated_nccl_group_ignores_stale_old_attempt_keys():
         (np.float64, 8),
     ],
 )
-def test_f06_reduce_scatter_byte_limit_boundary_arithmetic(dtype, itemsize):
+def test_reduce_scatter_byte_limit_boundary_arithmetic(dtype, itemsize):
     int_max = 2**31 - 1
     expected = int_max // itemsize
     assert expected * itemsize <= int_max
@@ -743,7 +726,7 @@ def test_f06_reduce_scatter_byte_limit_boundary_arithmetic(dtype, itemsize):
     xp.gloo_reduce_scatter_validate_size(0, itemsize)
 
 
-def test_f06_reduce_scatter_float32_2pow29_is_rejected_by_limit():
+def test_reduce_scatter_float32_2pow29_is_rejected_by_limit():
     # 2**29 float32 elements = 2 GiB: element count fits int32, bytes do not.
     assert 2**29 <= 2**31 - 1
     assert 2**29 * 4 > 2**31 - 1
@@ -760,7 +743,7 @@ def test_f06_reduce_scatter_float32_2pow29_is_rejected_by_limit():
 
 
 # ---------------------------------------------------------------------------
-# F07 — alignment and strict CUDA-array-interface validation
+# alignment and strict CUDA-array-interface validation
 # ---------------------------------------------------------------------------
 def _dev_array(**kwargs):
     base = dict(
@@ -775,7 +758,7 @@ def _dev_array(**kwargs):
     return FakeCupyArray(base.pop("shape"), base.pop("dtype"), **base)
 
 
-def test_f07_unaligned_numpy_view_rejected_before_native():
+def test_unaligned_numpy_view_rejected_before_native():
     buf = bytearray(33)
     unaligned = np.ndarray((4,), dtype=np.int64, buffer=buf, offset=1)
     assert unaligned.flags.c_contiguous is True
@@ -805,7 +788,7 @@ def test_f07_unaligned_numpy_view_rejected_before_native():
         )
 
 
-def test_f07_device_interface_requires_readonly_pointer_strides_device():
+def test_device_interface_requires_readonly_pointer_strides_device():
     ok = _dev_array()
     info = collective_utils.resolve_buffer(
         ok, op="allreduce", name="send_data", backend="nccl", device_id=1
@@ -909,9 +892,9 @@ def test_f07_device_interface_requires_readonly_pointer_strides_device():
 
 
 # ---------------------------------------------------------------------------
-# F08 — timeout granularity and per-group timeout precedence
+# timeout granularity and per-group timeout precedence
 # ---------------------------------------------------------------------------
-def test_f08_submillisecond_rejected_and_tcpstore_uses_milliseconds():
+def test_submillisecond_rejected_and_tcpstore_uses_milliseconds():
     with pytest.raises(ValueError, match="granularity|1 ms"):
         resolve_timeout(0.0005)
     assert resolve_timeout(0.05) == 0.05
@@ -935,7 +918,7 @@ def test_f08_submillisecond_rejected_and_tcpstore_uses_milliseconds():
     assert elapsed < 1.5, elapsed
 
 
-def test_f08_default_group_uses_session_timeout_and_subgroup_can_override():
+def test_default_group_uses_session_timeout_and_subgroup_can_override():
     # Gloo single-rank default group: explicit init timeout beats pg_options.
     port = find_free_port()
     session = CollectiveSession(
@@ -1011,9 +994,9 @@ def test_f08_default_group_uses_session_timeout_and_subgroup_can_override():
 
 
 # ---------------------------------------------------------------------------
-# F11 — non-Linux Gloo reduce_scatter error contract at ProcessGroup boundary
+# non-Linux Gloo reduce_scatter error contract at ProcessGroup boundary
 # ---------------------------------------------------------------------------
-def test_f11_reduce_scatter_non_linux_clear_error_zero_length_noop():
+def test_reduce_scatter_non_linux_clear_error_zero_length_noop():
     if collective_utils.os.name == "posix" and __import__("sys").platform.startswith(
         "linux"
     ):
@@ -1040,7 +1023,7 @@ def test_f11_reduce_scatter_non_linux_clear_error_zero_length_noop():
         session.close(timeout=2.0)
 
 
-def test_f02_concurrent_close_calls_serialize_and_complete_once():
+def test_concurrent_close_calls_serialize_and_complete_once():
     """Two concurrent full-session closes must not race store/env clearing."""
     port = find_free_port()
     session = CollectiveSession(
@@ -1101,7 +1084,7 @@ def test_f02_concurrent_close_calls_serialize_and_complete_once():
     s2.close(timeout=2.0)
 
 
-def test_f08_invalid_close_timeout_leaves_session_group_untouched():
+def test_invalid_close_timeout_leaves_session_group_untouched():
     """Invalid timeout must be rejected before the close state machine changes."""
     session = CollectiveSession(
         master_ip="127.0.0.1",
@@ -1140,7 +1123,7 @@ def test_f08_invalid_close_timeout_leaves_session_group_untouched():
 
 
 # ---------------------------------------------------------------------------
-# Self-review B1 — standalone PG with exhausted/sub-ms remaining deadline
+# Standalone PG with exhausted/sub-ms remaining deadline
 # ---------------------------------------------------------------------------
 def _standalone_gloo_pg(port, timeout=5.0):
     opts = ProcessGroup.Options()
@@ -1150,7 +1133,7 @@ def _standalone_gloo_pg(port, timeout=5.0):
     return ProcessGroupGloo("127.0.0.1", 0, 1, group_name="default", pg_options=opts)
 
 
-def test_b1_standalone_gloo_zero_timeout_closes_own_session_and_reuses_port():
+def test_standalone_gloo_zero_timeout_closes_own_session_and_reuses_port():
     port = find_free_port()
     pg = _standalone_gloo_pg(port)
     assert pg._own_session is True and pg._session is not None
@@ -1171,7 +1154,7 @@ def test_b1_standalone_gloo_zero_timeout_closes_own_session_and_reuses_port():
     s.close(timeout=2.0)
 
 
-def test_b1_standalone_gloo_drain_timeout_keeps_own_session_for_retry():
+def test_standalone_gloo_drain_timeout_keeps_own_session_for_retry():
     port = find_free_port()
     pg = _standalone_gloo_pg(port)
     started = threading.Event()
@@ -1192,7 +1175,7 @@ def test_b1_standalone_gloo_drain_timeout_keeps_own_session_for_retry():
         assert pg._session is not None
         release.set()
         await asyncio.wait_for(fut, timeout=10.0)
-        # R09: a completed future does not mean the executor worker thread has
+        # a completed future does not mean the executor worker thread has
         # exited yet (future delivery happens before _worker_exited).  Wait on
         # a bounded condition for the worker to finish; then the zero-second
         # close is a deterministic probe that can complete immediately.
@@ -1227,8 +1210,8 @@ def test_b1_standalone_gloo_drain_timeout_keeps_own_session_for_retry():
                 pass
 
 
-def test_r09_zero_timeout_probe_while_worker_still_exiting_and_retry():
-    """Deterministic replacement for the old timing-dependent B1 assertion.
+def test_zero_timeout_close_can_retry_while_worker_exits():
+    """A zero-timeout probe can race with worker exit.
 
     A future may already be resolved while the executor's worker thread has
     not marked itself exited yet.  With a controlled executor stub that reports
@@ -1289,7 +1272,7 @@ def test_r09_zero_timeout_probe_while_worker_still_exiting_and_retry():
                 pass
 
 
-def test_f08_tcpstore_server_wait_for_missing_workers_uses_ms_timeout():
+def test_tcpstore_server_wait_for_missing_workers_uses_ms_timeout():
     """The server's waitForWorkers loop must not truncate 50 ms to 1 s."""
     port = find_free_port()
     t0 = time.monotonic()

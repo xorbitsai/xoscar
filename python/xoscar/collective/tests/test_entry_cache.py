@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""T18: bounded local-only RankActor reference cache and invalidation.
+"""Bounded local-only RankActor reference cache and invalidation.
 
 Unit tests drive the cache helpers directly (loop identity, context identity,
 pid/fork guard, closed-loop purge, generation change, LRU bound, bypass when no
@@ -338,7 +338,7 @@ class CacheWorker(Actor):
         }
 
     async def destroy_probe(self):
-        """Full session teardown; report the T18 cache state afterwards."""
+        """Full session teardown; report the actor reference cache state afterwards."""
         destroyed = await core_mod.destroy_process_group(address=self.address)
         return {
             "destroyed": destroyed,
@@ -500,7 +500,7 @@ async def test_cache_invalidated_when_rank_actor_destroyed_and_recreated():
         assert all(r["cache_len"] == 1 for r in warmed)
 
         # Destroy the RankActor actors themselves (the main-process path, as in
-        # the T15 lifecycle tests).  __pre_destroy__ -> _full_teardown must
+        # the group lifecycle tests).  __pre_destroy__ -> _full_teardown must
         # invalidate the cache and the generation token inside the worker.
         rank_refs = [await actor_ref(address=a, uid="RankActor") for a in addrs]
         await asyncio.gather(*[ref.destroy() for ref in rank_refs])

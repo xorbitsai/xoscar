@@ -1,6 +1,6 @@
 # Copyright 2026 XProbe Inc.
 # Licensed under the Apache License, Version 2.0.
-"""T17e regression tests: wrong arguments fail loudly; old positional calls work.
+"""Argument validation and compatibility with positional calls.
 
 Two groups of tests:
 
@@ -8,7 +8,7 @@ Two groups of tests:
   builds: it invokes the public async API using only the historical positional
   argument order for all eight operators and checks results.
 * The argument-policy tests are feature-detected on the presence of the shared
-  validation layer (T04, ``xoscar.collective.utils.resolve_buffer`` /
+  validation layer (``xoscar.collective.utils.resolve_buffer`` /
   ``validate_*``).  They are skipped with a concrete reason on baseline builds
   that predate it and run strictly on the integrated candidate:
 
@@ -59,7 +59,7 @@ from ._helpers import gpu_count, require_cuda
 
 pytestmark = pytest.mark.collective
 
-try:  # validation layer (T04) is absent on baseline
+try:  # validation layer is absent on baseline
     from .. import utils as _collective_utils
 
     _HAS_VALIDATION = any(
@@ -87,7 +87,7 @@ except Exception:  # pragma: no cover
 
 def _policy_reason() -> str:
     return (
-        "T04/T17e validation layer not present in this build "
+        "Collective validation layer not present in this build "
         "(skipped on baseline; runs on the integrated candidate)"
     )
 
@@ -150,7 +150,7 @@ class PositionalActor(Actor):
         np.testing.assert_array_equal(recv, np.array([1, 2, 2, 3], dtype=np.int32))
 
         # scatter(send_list, recv, root, tag, group_name, stream) — guard-backed
-        # views keep the baseline T01 path memory-safe (see test_core.py).
+        # views keep the baseline scatter path memory-safe (see test_core.py).
         chunk = 2
         P = 2
         if r == 0:

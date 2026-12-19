@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""T08: ProcessGroupGloo owns an ``xp.Workspace`` and reuses scratch capacity.
+"""ProcessGroupGloo owns an ``xp.Workspace`` and reuses scratch capacity.
 
 Real 2-rank Gloo actor pools.  ``reduce`` (non-root temporary) and
 ``reduce_scatter`` (default copy path) lease scratch space from the group's

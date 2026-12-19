@@ -11,11 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for the second-round review (R01-R02, R04-R07, R10).
+"""Concurrent group creation, retries, cancellation and shutdown.
 
-Windows-runnable parts use real Gloo (libuv) or the in-memory NCCL mock.
-GPU-only aspects of R03/R08/R10/R11 are covered by their own test files.
-"""
+These tests use real Gloo groups or an in-memory NCCL mock."""
 from __future__ import annotations
 
 import asyncio
@@ -36,7 +34,7 @@ from ..session import StoreTimeoutError
 from ._helpers import find_free_port, run_ranks
 from .test_nccl_mock import _run_concurrent as _run_threads
 from .test_nccl_mock import group_name_for, make_cluster, member_fingerprint
-from .test_review_fixes import (
+from .test_process_group_resources import (
     _basic_nccl_buffers,
     _make_event_mock_cluster,
     _standalone_gloo_pg,
@@ -55,9 +53,9 @@ def _run_capture(functions, timeout=30.0):
 
 
 # ---------------------------------------------------------------------------
-# R01 — single terminal decision for an attempt (all enter or none)
+# single terminal decision for an attempt (all enter or none)
 # ---------------------------------------------------------------------------
-def test_r01_early_member_timeout_before_late_member_does_not_split_commit():
+def test_early_member_timeout_before_late_member_does_not_split_commit():
     """Rank 2 joins after rank 1's original deadline but before root's.
 
     Anchor both delays to the first token poll, so thread startup cannot
@@ -114,7 +112,7 @@ def test_r01_early_member_timeout_before_late_member_does_not_split_commit():
             env.session.close(timeout=1.0)
 
 
-def test_r01_late_member_after_deadline_aborts_all_and_no_constructor():
+def test_late_member_after_deadline_aborts_all_and_no_constructor():
     """Rank 2 arrives after the canonical deadline (.30s): root aborts, rank 1
     reads the abort, rank 2 sees stale/aborted attempt and does not construct.
     Constructors must be all zero (never just root+early member)."""
@@ -153,7 +151,7 @@ def test_r01_late_member_after_deadline_aborts_all_and_no_constructor():
             env.session.close(timeout=1.0)
 
 
-def test_r01_commit_and_cancel_collision_is_all_or_none():
+def test_commit_and_cancel_collision_is_all_or_none():
     """A member joining around the deadline must yield either all-commit or
     all-abort: constructors count is 0 or 3 and all members agree."""
     for join_delay in (0.18, 0.20, 0.21, 0.22, 0.23, 0.24):
@@ -190,8 +188,8 @@ def test_r01_commit_and_cancel_collision_is_all_or_none():
                 env.session.close(timeout=1.0)
 
 
-def test_r02_absent_member_first_retry_ignores_stale_failed_token():
-    """R02: root's first solo attempt times out and leaves an abort decision
+def test_absent_member_first_retry_ignores_stale_failed_token():
+    """Root's first solo attempt times out and leaves an abort decision
     under token T0.  The previously-absent member then calls for the first
     time; it must NOT accept T0/its stale error, but wait for root's retry
     token T1 (published 60 ms later) and both must succeed."""
@@ -249,9 +247,9 @@ def test_r02_absent_member_first_retry_ignores_stale_failed_token():
 
 
 # ---------------------------------------------------------------------------
-# R05 — close deadline covers lock/build waits and owner handoff
+# close deadline covers lock/build waits and owner handoff
 # ---------------------------------------------------------------------------
-def test_r05_session_close_deadline_covers_in_progress_group_build():
+def test_session_close_deadline_covers_in_progress_group_build():
     ranks, store = make_cluster(2, timeout=0.52)
     build_result = {}
 
@@ -277,14 +275,14 @@ def test_r05_session_close_deadline_covers_in_progress_group_build():
     t.join(10.0)
     assert not t.is_alive()
     assert build_result.get("out", "").startswith("StoreTimeoutError"), build_result
-    # Self-review: the finished builder rolled back; a retry now closes.
+    # The finished builder rolled back; a retry now closes.
     ranks[0].session.close(timeout=1.0)
     assert ranks[0].session._close_complete is True
     assert ranks[0].session._groups == {}
     assert ranks[0].session._building == {}
 
 
-def test_r05_session_close_waiter_and_owner_share_absolute_deadline():
+def test_session_close_waiter_and_owner_share_absolute_deadline():
     ranks, store = _make_event_mock_cluster(1, timeout=1.0, events_complete=False)
     env = ranks[0]
     try:
@@ -338,7 +336,7 @@ def test_r05_session_close_waiter_and_owner_share_absolute_deadline():
                 env.session.close(timeout=1.0)
 
 
-def test_r05_pg_close_waiter_and_owner_share_absolute_deadline():
+def test_pg_close_waiter_and_owner_share_absolute_deadline():
     ranks, store = _make_event_mock_cluster(1, timeout=1.0, events_complete=False)
     env = ranks[0]
     try:
@@ -386,9 +384,9 @@ def test_r05_pg_close_waiter_and_owner_share_absolute_deadline():
 
 
 # ---------------------------------------------------------------------------
-# R06 — first submit vs close linearization
+# first submit vs close linearization
 # ---------------------------------------------------------------------------
-def test_r06_first_submit_and_close_are_linearized(monkeypatch):
+def test_first_submit_and_close_are_linearized(monkeypatch):
     entered = threading.Event()
     release = threading.Event()
     orig = pg_mod.SerialExecutor
@@ -452,7 +450,7 @@ def test_r06_first_submit_and_close_are_linearized(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# R07 — cancel during destroy finalizes actor state if close succeeded
+# cancel during destroy finalizes actor state if close succeeded
 # ---------------------------------------------------------------------------
 class _FakeActor:
     _finalize_full_teardown = RankActor._finalize_full_teardown
@@ -483,7 +481,7 @@ class _SlowSession:
         self.settled_after = timeout
 
 
-def test_r07_cancel_during_destroy_finalizes_state_after_background_close():
+def test_cancel_during_destroy_finalizes_state_after_background_close():
     async def scenario():
         session = _SlowSession(sleep=0.15)
         actor = _FakeActor(session)
@@ -505,7 +503,7 @@ def test_r07_cancel_during_destroy_finalizes_state_after_background_close():
     asyncio.run(scenario())
 
 
-def test_r07_cancel_during_failed_destroy_keeps_retryable_state():
+def test_cancel_during_failed_destroy_keeps_retryable_state():
     async def scenario():
         session = _SlowSession(sleep=0.1, fail=True)
         actor = _FakeActor(session)
@@ -537,9 +535,9 @@ def test_r07_cancel_during_failed_destroy_keeps_retryable_state():
 
 
 # ---------------------------------------------------------------------------
-# R10 — PTDS completion events must be per submitting host thread
+# PTDS completion events must be per submitting host thread
 # ---------------------------------------------------------------------------
-def test_r10_ptds_completion_events_are_per_thread_not_per_python_singleton(
+def test_ptds_completion_events_are_per_thread_not_per_python_singleton(
     monkeypatch,
 ):
     ranks, store = _make_event_mock_cluster(1, timeout=2.0, events_complete=False)
@@ -592,9 +590,9 @@ def test_r10_ptds_completion_events_are_per_thread_not_per_python_singleton(
 
 
 # ---------------------------------------------------------------------------
-# R02 (Gloo, real processes) and R04 (Gloo operation timeout after skew)
+# Gloo retries and operation timeouts with staggered arrivals
 # ---------------------------------------------------------------------------
-def _r02_gloo_worker(rank, port):
+def _stale_token_retry_worker(rank, port):
     from xoscar.collective.session import CollectiveSession, StoreTimeoutError
 
     session = CollectiveSession(
@@ -628,7 +626,7 @@ def _r02_gloo_worker(rank, port):
             except StoreTimeoutError:
                 pass
             # Leave a window in which the absent member's first call observes
-            # the failed T0 attempt before our retry publishes T1 (R02).
+            # the failed T0 attempt before our retry publishes T1.
             time.sleep(0.12)
             got = session.create_subgroup([1, 2], pg_options=retry_opts)
             assert got == name, got
@@ -650,12 +648,14 @@ def _r02_gloo_worker(rank, port):
         session.close(timeout=5.0)
 
 
-def test_r02_gloo_absent_member_first_retry_renegotiates_stale_token():
-    result = run_ranks(_r02_gloo_worker, 3, timeout=90.0, label="review-r02-gloo")
+def test_gloo_absent_member_first_retry_renegotiates_stale_token():
+    result = run_ranks(
+        _stale_token_retry_worker, 3, timeout=90.0, label="gloo-stale-token-retry"
+    )
     assert result.ok and result.exitcodes == [0, 0, 0]
 
 
-def _r04_gloo_worker(rank, port):
+def _delayed_join_worker(rank, port):
     from xoscar.collective.session import CollectiveSession
 
     session = CollectiveSession(
@@ -705,20 +705,20 @@ def _r04_gloo_worker(rank, port):
         session.close(timeout=5.0)
 
 
-def test_r04_gloo_skewed_join_restores_full_operation_timeout_on_all_ranks():
+def test_gloo_skewed_join_restores_full_operation_timeout_on_all_ranks():
     """3-process libuv Gloo: subgroup join skewed by 1.02 s, then rank 0 delays
     another .75 s before allreduce.  Both members must keep the full 1.5 s
     operation timeout (old code truncated rank 1's timeout to ~0.47 s and the
     collective failed)."""
-    result = run_ranks(_r04_gloo_worker, 3, timeout=90.0, label="review-r04-gloo")
+    result = run_ranks(_delayed_join_worker, 3, timeout=90.0, label="gloo-delayed-join")
     assert result.ok and result.exitcodes == [0, 0, 0]
 
 
 # ---------------------------------------------------------------------------
-# R01/R02 control-channel failure: uncertain decision fails the whole session
+# control-channel failure: uncertain decision fails the whole session
 # ---------------------------------------------------------------------------
-def test_r01_missing_decision_member_atomically_aborts_attempt():
-    """S01: if the coordinator never publishes a decision, a joined member
+def test_missing_decision_member_atomically_aborts_attempt():
+    """If the coordinator never publishes a decision, a joined member
     atomically aborts the still-open attempt when its local timeout+grace
     expires.  This is a normal all-abort outcome (no session control failure,
     no constructor), not a unilateral exit leaving an open attempt behind."""
@@ -764,7 +764,7 @@ def test_r01_missing_decision_member_atomically_aborts_attempt():
         ranks[0].session.close(timeout=1.0)
 
 
-def test_r01_store_transport_error_marks_control_failure_not_timeout():
+def test_store_transport_error_marks_control_failure_not_timeout():
     ranks, store = make_cluster(2, timeout=1.0)
 
     def boom(keys, timeout_ms=None):
@@ -787,8 +787,8 @@ def test_r01_store_transport_error_marks_control_failure_not_timeout():
         assert env.session._close_complete is True
 
 
-def test_r11_zero_size_device_view_is_contiguous_despite_strides_and_flag():
-    """R11 follow-up: a zero-element array has no element order; arbitrary
+def test_zero_size_device_view_is_contiguous_despite_strides_and_flag():
+    """A zero-element array has no element order; arbitrary
     strides and flags.c_contiguous=False must not reject a zero-length no-op."""
     from ._nccl_mock import FakeCupyArray
 

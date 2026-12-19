@@ -1,7 +1,7 @@
 # Copyright 2026 XProbe Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""T03: blocking Gloo collectives must release the GIL.
+"""Blocking Gloo collectives must release the GIL.
 
 The handshake is event based (no fixed sleeps as evidence): process A starts a
 blocking collective in a worker thread, process A's *main* thread must be able

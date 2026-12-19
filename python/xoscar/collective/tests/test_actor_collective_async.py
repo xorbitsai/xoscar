@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""T11: Gloo collectives must not block the actor event loop.
+"""Gloo collectives must not block the actor event loop.
 
 Real 2/3-rank Gloo actor pools.  Public collectives are issued from user actor
 methods; Gloo executes on the per-group ``SerialExecutor`` worker thread while
@@ -88,7 +88,7 @@ class AsyncProbeWorker(Actor):
         ref = await self._rank_ref()
         return await ref.process_group("default")
 
-    # -- T11: heartbeat while a public collective is blocked ---------------
+    # -- heartbeat while a public collective is blocked ---------------
     async def allreduce_heartbeat(self, n=4, heartbeat=0.01):
         send = np.full(n, self._rank + 1, dtype=np.int32)
         recv = np.zeros(n, dtype=np.int32)
@@ -131,7 +131,7 @@ class AsyncProbeWorker(Actor):
         await allreduce_public(send, recv)
         return int(recv[0])
 
-    # -- T11: queued vs running cancellation through the public API --------
+    # -- queued vs running cancellation through the public API --------
     async def cancel_flow_leader(self):
         pg = await self._pg()
         send = np.full(4, 1, dtype=np.int32)
@@ -198,7 +198,7 @@ class AsyncProbeWorker(Actor):
         await allreduce_public(send, recv)
         return {"first": first, "second": int(recv[0])}
 
-    # -- T11: timeout cancellation (wait_for) + recovery --------------------
+    # -- timeout cancellation (wait_for) + recovery --------------------
     async def timeout_leader(self, timeout=0.2):
         pg = await self._pg()
         send = np.full(4, 1, dtype=np.int32)
@@ -239,7 +239,7 @@ class AsyncProbeWorker(Actor):
         await allreduce_public(send, recv)
         return {"first": first, "second": int(recv[0])}
 
-    # -- T11: error propagation through the executor + recovery -------------
+    # -- error propagation through the executor + recovery -------------
     async def error_then_recover(self):
         pg = await self._pg()
         bad_send = np.arange(8, dtype=np.int32)[::2]
@@ -260,7 +260,7 @@ class AsyncProbeWorker(Actor):
             "alive": ex.worker_alive if ex is not None else None,
         }
 
-    # -- T11/T15: PG close while a native call is in flight -----------------
+    # -- PG close while a native call is in flight -----------------
     async def close_during_inflight_leader(self):
         ref = await self._rank_ref()
         pg = await ref.process_group("default")
@@ -303,7 +303,7 @@ class AsyncProbeWorker(Actor):
         await allreduce_public(send, recv)
         return int(recv[0])
 
-    # -- F02: public destroy is offloaded and drains in-flight work ---------
+    # -- public destroy is offloaded and drains in-flight work ---------
     async def destroy_offloop_leader(self):
         ref = await self._rank_ref()
         pg = await ref.process_group("default")
@@ -358,7 +358,7 @@ class AsyncProbeWorker(Actor):
         await allreduce_public(send, recv)
         return int(recv[0])
 
-    # -- T11/T15: full destroy after cancelling a running native call -------
+    # -- full destroy after cancelling a running native call -------
     async def cancel_then_destroy(self):
         ref = await self._rank_ref()
         pg = await ref.process_group("default")
@@ -399,7 +399,7 @@ class AsyncProbeWorker(Actor):
         await allreduce_public(send, recv)
         return int(recv[0])
 
-    # -- T11: new_group blocking wait is offloaded --------------------------
+    # -- new_group blocking wait is offloaded --------------------------
     async def new_group_with_timeout(self, ranks, timeout=3.0):
         opts = ProcessGroup.Options()
         opts.timeout = timeout
@@ -443,7 +443,7 @@ async def _make_workers(ctx, addrs, world, port):
 
 
 # ---------------------------------------------------------------------------
-# T11 tests
+# Async collective tests
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_public_allreduce_offloads_gloo_and_keeps_loop_and_other_actors_responsive():
@@ -467,7 +467,9 @@ async def test_public_allreduce_offloads_gloo_and_keeps_loop_and_other_actors_re
         t0 = time.perf_counter()
         assert await asyncio.wait_for(ping.ping(), timeout=3.0) == "pong"
         ping_elapsed = time.perf_counter() - t0
-        assert ping_elapsed < 0.5, f"independent Actor ping took {ping_elapsed:.3f}s"
+        assert (
+            ping_elapsed < 0.5
+        ), f"independent Actor ping took {format(ping_elapsed, '.3f')}s"
         assert not hb_task.done(), "collective finished before the delayed peer"
 
         hb = await asyncio.wait_for(hb_task, timeout=20.0)
@@ -479,7 +481,7 @@ async def test_public_allreduce_offloads_gloo_and_keeps_loop_and_other_actors_re
         assert hb["ticks"] >= 20, f"heartbeat only ticked {hb['ticks']} times"
         lags = sorted(hb["lags_ms"])
         p95 = lags[min(len(lags) - 1, int(0.95 * (len(lags) - 1)))]
-        assert p95 < 250.0, f"event-loop lag P95 {p95:.1f}ms while Gloo ran"
+        assert p95 < 250.0, f"event-loop lag P95 {format(p95, '.1f')}ms while Gloo ran"
 
         assert await asyncio.gather(w0.teardown(), w1.teardown()) == [True, True]
 
@@ -502,7 +504,9 @@ async def test_init_blocking_rendezvous_wait_does_not_block_event_loop():
         t0 = time.perf_counter()
         assert await asyncio.wait_for(ping.ping(), timeout=3.0) == "pong"
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.5, f"ping during blocking init took {elapsed:.3f}s"
+        assert (
+            elapsed < 0.5
+        ), f"ping during blocking init took {format(elapsed, '.3f')}s"
         assert not init0.done()
 
         assert await asyncio.wait_for(w1.init(timeout=20.0), timeout=20.0) == "ok"
@@ -536,13 +540,13 @@ async def test_new_group_blocking_connect_does_not_block_event_loop():
         ping_elapsed = time.perf_counter() - p0
         assert (
             ping_elapsed < 0.5
-        ), f"ping during blocking new_group took {ping_elapsed:.3f}s"
+        ), f"ping during blocking new_group took {format(ping_elapsed, '.3f')}s"
         assert not ng_task.done()
 
         res = await asyncio.wait_for(ng_task, timeout=30.0)
         waited = time.perf_counter() - t0
         assert isinstance(res, str) and "Error" in res, res
-        assert waited >= 1.5, f"new_group failed only after {waited:.2f}s"
+        assert waited >= 1.5, f"new_group failed only after {format(waited, '.2f')}s"
         assert await workers[0].group_names() == ["default"]
 
         # default group still works after the failed subgroup attempt
@@ -692,7 +696,7 @@ async def test_full_destroy_waits_for_cancelled_running_call_and_reinit_works():
 
 @pytest.mark.asyncio
 async def test_destroy_process_group_offloads_drain_and_keeps_actor_responsive():
-    """F02: public destroy drains in-flight Gloo work off the actor event loop.
+    """Public destroy drains in-flight Gloo work off the actor event loop.
 
     While rank 0 awaits destroy_process_group() (waiting for the delayed peer
     so its in-flight allreduce can finish), an independent PingActor in the
@@ -716,7 +720,9 @@ async def test_destroy_process_group_offloads_drain_and_keeps_actor_responsive()
         p0 = time.perf_counter()
         assert await asyncio.wait_for(ping.ping(), timeout=3.0) == "pong"
         ping_elapsed = time.perf_counter() - p0
-        assert ping_elapsed < 0.5, f"ping during destroy took {ping_elapsed:.3f}s"
+        assert (
+            ping_elapsed < 0.5
+        ), f"ping during destroy took {format(ping_elapsed, '.3f')}s"
         assert not leader_task.done()
 
         leader = await asyncio.wait_for(leader_task, timeout=20.0)

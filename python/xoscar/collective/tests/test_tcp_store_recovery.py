@@ -1,22 +1,22 @@
 # Copyright 2026 XProbe Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""Regression tests for review finding R4 (native TCPStore Q01/Q04/Q05/Q06).
+"""Native TCPStore connection recovery, bounded writes and prefix cleanup.
 
 All tests use real C++ TCPStore clients (and, where no fault injection is
 needed, real C++ TCPStore servers) on dynamically allocated localhost ports;
 no WSL/GPU is required.
 
-* Q01 -- after an RPC lost its response the decision record is read through a
+* after an RPC lost its response the decision record is read through a
   fresh, bounded, read-only control connection (``get_recovered``) and the
   clean connection replaces the invalidated main one.
-* Q04 -- explicit CHECK/GET deadline expiry drops/invalidates the connection;
+* explicit CHECK/GET deadline expiry drops/invalidates the connection;
   normal CHECK NOT_READY and a plain ``wait`` between-poll timeout keep the
   healthy connection; lock-wait expiry never touches another thread's socket.
-* Q05 -- ``wait`` releases the connection lock between complete CHECK polls so
+* ``wait`` releases the connection lock between complete CHECK polls so
   same-store writers interleave; control writes/CAS/SET accept a total
   deadline and default to the bounded ``min(store timeout, 1000 ms)``.
-* Q06 -- ``delete_prefix`` removes every server key under an attempt prefix
+* ``delete_prefix`` removes every server key under an attempt prefix
   (including Gloo rendezvous internal keys), bounded and GIL-released.
 """
 
@@ -42,7 +42,7 @@ QT_ADD = 3
 QT_CHECK = 4
 QT_GETNUMKEYS = 6
 QT_DELETE_KEY = 8
-QT_DELETE_PREFIX = 12  # appended for R4 Q06; legacy servers do not know it
+QT_DELETE_PREFIX = 12  # unsupported by legacy servers
 
 
 def _raw_store(port, *, is_server, num_workers=1, timeout=2.0):
@@ -464,19 +464,19 @@ def _assert_non_timeout_error(exc_info, *, mentions=()):
     return message
 
 
-DECISION = "xoscar/nonce-r4/attempt/gloo/fp0123456789abcdef/decision"
+DECISION = "xoscar/nonce-kv/attempt/gloo/fp0123456789abcdef/decision"
 PREFIXED_DECISION = b"/" + DECISION.encode("ascii")
 OPEN = b'{"decision":"open","token":"tok-1"}'
 COMMIT = b'{"decision":"commit","joins":{"0":"req-0","1":"req-1"},' b'"token":"tok-1"}'
 
 
 # ---------------------------------------------------------------------------
-# Q01 -- recoverable read-only decision connection
+# recoverable read-only decision connection
 # ---------------------------------------------------------------------------
 
 
-def test_q01_lost_compare_set_reply_after_apply_get_recovered_returns_commit():
-    """Review repro Q01: the server applies OPEN->COMMIT then closes the
+def test_lost_compare_set_reply_after_apply_get_recovered_returns_commit():
+    """The server applies OPEN->COMMIT then closes the
     request connection without replying. The main store connection is dropped;
     get_recovered opens a fresh read-only control connection, returns COMMIT,
     and installs that clean connection so later reads/writes work. No worker
@@ -525,12 +525,12 @@ def test_q01_lost_compare_set_reply_after_apply_get_recovered_returns_commit():
 
         # The fresh clean connection replaced the main connection.
         assert store.get_bytes(DECISION, timeout_ms=500) == COMMIT
-        store.set_bytes("error/r4", b"after-recovery", timeout_ms=500)
-        assert store.get_bytes("error/r4", timeout_ms=500) == b"after-recovery"
+        store.set_bytes("error/kv", b"after-recovery", timeout_ms=500)
+        assert store.get_bytes("error/kv", timeout_ms=500) == b"after-recovery"
 
 
-def test_q01_lost_compare_set_reply_without_apply_returns_open_and_can_commit():
-    """Q01 (b): the response is lost BEFORE the server applies the commit.
+def test_lost_compare_set_reply_without_apply_returns_open_and_can_commit():
+    """The response is lost BEFORE the server applies the commit.
     get_recovered returns the still-OPEN decision, and the clean connection it
     installs lets the caller's next explicit commit succeed (no automatic
     blind replay)."""
@@ -558,8 +558,8 @@ def test_q01_lost_compare_set_reply_without_apply_returns_open_and_can_commit():
         assert server.counts["add"] == 1
 
 
-def test_q01_late_old_get_response_never_read_by_recovery():
-    """Q01 (c): the old GET response is gated and arrives only after the
+def test_late_old_get_response_never_read_by_recovery():
+    """The old GET response is gated and arrives only after the
     caller's RPC timed out and the old connection was dropped. Recovery must
     read the fresh server value on a new connection, never the stale payload
     still being sent on the old socket."""
@@ -589,8 +589,8 @@ def test_q01_late_old_get_response_never_read_by_recovery():
         assert store.get_bytes("late/value", timeout_ms=500) == b"NEW-CURRENT"
 
 
-def test_q01_gated_compare_set_response_timeout_then_recovery_reads_applied_commit():
-    """Q01 timeout variant: the compare_set WAS applied but its response is
+def test_gated_compare_set_response_timeout_then_recovery_reads_applied_commit():
+    """The compare_set WAS applied but its response is
     stalled past the caller's deadline. The dirty connection is dropped; the
     late response is never read; get_recovered reads the applied COMMIT on a
     fresh connection."""
@@ -620,8 +620,8 @@ def test_q01_gated_compare_set_response_timeout_then_recovery_reads_applied_comm
         assert server.counts["add"] == 1
 
 
-def test_q01_unrecoverable_connection_refused_fails_bounded():
-    """Q01 (d): after the lost compare_set reply the server stops accepting new
+def test_unrecoverable_connection_refused_fails_bounded():
+    """After the lost compare_set reply the server stops accepting new
     connections. get_recovered fails boundedly with a non-timeout RuntimeError
     and leaves the store unusable (never a fake success or an unbounded retry)."""
     with _wire_pair() as (server, store):
@@ -653,8 +653,8 @@ def test_q01_unrecoverable_connection_refused_fails_bounded():
         assert "timed out" not in str(excinfo.value).lower()
 
 
-def test_q01_stalled_fresh_connection_is_bounded():
-    """Q01 (d): the server accepts the fresh control connection but never
+def test_stalled_fresh_connection_is_bounded():
+    """The server accepts the fresh control connection but never
     answers the recovery GET. get_recovered is bounded by its total deadline
     (connect + send + header/payload recv), not by the store's 300 s default."""
     with _wire_pair() as (server, store):
@@ -681,7 +681,7 @@ def test_q01_stalled_fresh_connection_is_bounded():
         assert "unavailable" in str(excinfo.value).lower()
 
 
-def test_q01_get_recovered_existing_and_missing_key_on_real_tcpstore(
+def test_get_recovered_existing_and_missing_key_on_real_tcpstore(
     unused_tcp_port,
 ):
     """Real C++ TCPStore server/client: get_recovered returns an existing key
@@ -689,7 +689,7 @@ def test_q01_get_recovered_existing_and_missing_key_on_real_tcpstore(
     key is bounded by the total deadline (the real server closes the connection
     for a missing GET) and leaves the store unusable."""
     with _real_store_pair(unused_tcp_port) as (server, _client):
-        server.set_bytes("existing/r4", b"payload-r4")
+        server.set_bytes("existing/kv", b"payload-kv")
 
         # Use a raw client too, so its store timeout is known and small.
         client = None
@@ -702,16 +702,16 @@ def test_q01_get_recovered_existing_and_missing_key_on_real_tcpstore(
             )
             assert (
                 client.get_recovered(
-                    "existing/r4", timeout_ms=timedelta(milliseconds=500)
+                    "existing/kv", timeout_ms=timedelta(milliseconds=500)
                 )
-                == b"payload-r4"
+                == b"payload-kv"
             )
             # Success installed the fresh connection for normal reads.
-            assert client.get_bytes("existing/r4", timeout_ms=500) == (b"payload-r4")
+            assert client.get_bytes("existing/kv", timeout_ms=500) == (b"payload-kv")
 
             t0 = time.monotonic()
             with pytest.raises(RuntimeError) as excinfo:
-                client.get_recovered("missing/r4", timeout_ms=120)
+                client.get_recovered("missing/kv", timeout_ms=120)
             elapsed = time.monotonic() - t0
             message = _assert_non_timeout_error(
                 excinfo, mentions=("GET_RECOVERED", "deadline")
@@ -721,7 +721,7 @@ def test_q01_get_recovered_existing_and_missing_key_on_real_tcpstore(
 
             # Failed recovery leaves the store unusable.
             with pytest.raises(RuntimeError) as excinfo:
-                client.get_bytes("existing/r4", timeout_ms=200)
+                client.get_bytes("existing/kv", timeout_ms=200)
             assert "unavailable" in str(excinfo.value).lower()
             assert "timed out" not in str(excinfo.value).lower()
         finally:
@@ -729,16 +729,16 @@ def test_q01_get_recovered_existing_and_missing_key_on_real_tcpstore(
             gc.collect()
 
 
-def test_q01_get_recovered_releases_gil_while_waiting():
+def test_get_recovered_releases_gil_while_waiting():
     """get_recovered releases the GIL while its fresh GET is in flight."""
     with _wire_pair() as (server, store):
-        server.data[b"/gil/r4"] = b"gil-ok"
+        server.data[b"/gil/kv"] = b"gil-ok"
         server.gate_get_once = True
         result = {}
 
         def recover():
             try:
-                result["out"] = store.get_recovered("gil/r4", timeout_ms=1500)
+                result["out"] = store.get_recovered("gil/kv", timeout_ms=1500)
             except BaseException as e:  # noqa: BLE001
                 result["out"] = e
 
@@ -760,58 +760,58 @@ def test_q01_get_recovered_releases_gil_while_waiting():
 
 
 # ---------------------------------------------------------------------------
-# Q04 -- error classification for CHECK/GET/wait semantics
+# error classification for CHECK/GET/wait semantics
 # ---------------------------------------------------------------------------
 
 
-def test_q04_explicit_get_timeout_drops_connection_while_wait_preserves_healthy(
+def test_explicit_get_timeout_drops_connection_while_wait_preserves_healthy(
     unused_tcp_port,
 ):
-    """Q04: normal NOT_READY CHECK and a plain wait between-poll expiry keep
+    """Normal NOT_READY CHECK and a plain wait between-poll expiry keep
     the healthy connection; an explicit GET deadline expiry (even without a
     stalled response, just a missing key) invalidates the connection."""
     with _real_store_pair(unused_tcp_port) as (server, client):
-        server.set_bytes("present/r4", b"value-r4")
-        assert client.get_bytes("present/r4", timeout_ms=500) == b"value-r4"
+        server.set_bytes("present/kv", b"value-kv")
+        assert client.get_bytes("present/kv", timeout_ms=500) == b"value-kv"
 
         # Normal wait between-poll timeout: healthy connection is preserved.
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            client.wait(["never/r4"], timedelta(seconds=0.06))
+            client.wait(["never/kv"], timedelta(seconds=0.06))
         wait_elapsed = time.monotonic() - t0
         assert "timed out" in str(excinfo.value).lower()
         assert 0.03 <= wait_elapsed < 0.5, wait_elapsed
-        assert client.get_bytes("present/r4", timeout_ms=500) == b"value-r4"
+        assert client.get_bytes("present/kv", timeout_ms=500) == b"value-kv"
 
         # CHECK NOT_READY returns False and leaves the connection healthy.
-        assert client.check(["missing/r4"], timeout_ms=200) is False
-        client.set_bytes("missing/r4", b"now-there", timeout_ms=500)
-        assert client.get_bytes("missing/r4", timeout_ms=500) == b"now-there"
-        assert client.check(["missing/r4"], timeout_ms=200) is True
+        assert client.check(["missing/kv"], timeout_ms=200) is False
+        client.set_bytes("missing/kv", b"now-there", timeout_ms=500)
+        assert client.get_bytes("missing/kv", timeout_ms=500) == b"now-there"
+        assert client.check(["missing/kv"], timeout_ms=200) is True
 
         # Explicit GET timeout on a missing key: bounded, non-timeout, dirty
         # connection dropped (never a fake success or later stale read).
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            client.get_bytes("absent/r4", timeout_ms=80)
+            client.get_bytes("absent/kv", timeout_ms=80)
         get_elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(excinfo, mentions=("GET", "deadline"))
         assert "80" in message, message
         assert 0.05 <= get_elapsed < 0.5, get_elapsed
         with pytest.raises(RuntimeError) as excinfo:
-            client.get_bytes("present/r4", timeout_ms=200)
+            client.get_bytes("present/kv", timeout_ms=200)
         assert "unavailable" in str(excinfo.value).lower()
         assert "timed out" not in str(excinfo.value).lower()
 
 
 # ---------------------------------------------------------------------------
-# Q05 -- writes/CAS deadlines and non-blocking wait polling
+# writes/CAS deadlines and non-blocking wait polling
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("write_timeout", [None, 1000, timedelta(milliseconds=1000)])
-def test_q05_wait_does_not_block_same_store_writes(unused_tcp_port, write_timeout):
-    """Review repro Q05: thread A waits 360 ms for 'hello'; at ~40 ms thread B
+def test_wait_does_not_block_same_store_writes(unused_tcp_port, write_timeout):
+    """Thread A waits 360 ms for 'hello'; at ~40 ms thread B
     set_bytes('hello') on the SAME store. B must return quickly (well under
     the ~328 ms it used to wait for A's timeout), not after A gives up; A then
     observes the key and succeeds. Tested with the default and explicit
@@ -870,7 +870,7 @@ def test_q05_wait_does_not_block_same_store_writes(unused_tcp_port, write_timeou
         assert server.get_bytes("hello", timeout_ms=500) == b"from-thread-b"
 
 
-def test_q05_infinite_wait_does_not_block_same_store_write():
+def test_infinite_wait_does_not_block_same_store_write():
     """A wait with timeout == 0 polls indefinitely; it must still release the
     connection lock between complete CHECK polls so a same-store writer can
     publish the awaited key (previously the writer blocked forever)."""
@@ -902,13 +902,13 @@ def test_q05_infinite_wait_does_not_block_same_store_write():
         assert store.get_bytes("hello", timeout_ms=500) == b"from-b"
 
 
-def test_q05_write_lock_wait_timeout_does_not_touch_other_threads_connection():
+def test_write_lock_wait_timeout_does_not_touch_other_threads_connection():
     """A gated GET keeps activeOpLock_ while waiting for its response. Writes
     and CAS with timeout_ms=40 must fail near 40 ms (lock-wait deadline
     message), never touch A's connection, and A's gated GET must still succeed
     afterwards; the connection stays usable."""
     with _wire_pair() as (server, store):
-        server.data[b"/gated/r4"] = b"gated-payload"
+        server.data[b"/gated/kv"] = b"gated-payload"
         server.gate_get_once = True
         result_a = {}
 
@@ -917,7 +917,7 @@ def test_q05_write_lock_wait_timeout_does_not_touch_other_threads_connection():
             try:
                 result_a["out"] = (
                     "ok",
-                    store.get_bytes("gated/r4", timeout_ms=3000),
+                    store.get_bytes("gated/kv", timeout_ms=3000),
                     time.monotonic() - t0,
                 )
             except BaseException as e:  # noqa: BLE001
@@ -929,15 +929,15 @@ def test_q05_write_lock_wait_timeout_does_not_touch_other_threads_connection():
         assert thread_a.is_alive()
 
         calls = [
-            ("SET", lambda: store.set_bytes("x/r4", b"y", timeout_ms=40)),
+            ("SET", lambda: store.set_bytes("x/kv", b"y", timeout_ms=40)),
             (
                 "COMPARE_SET",
-                lambda: store.compare_set("x/r4", b"", b"y", timeout_ms=40),
+                lambda: store.compare_set("x/kv", b"", b"y", timeout_ms=40),
             ),
-            ("DELETE_KEY", lambda: store.delete_key("x/r4", timeout_ms=40)),
+            ("DELETE_KEY", lambda: store.delete_key("x/kv", timeout_ms=40)),
             (
                 "DELETE_PREFIX",
-                lambda: store.delete_prefix("x/r4", timeout_ms=40),
+                lambda: store.delete_prefix("x/kv", timeout_ms=40),
             ),
         ]
         for rpc, call in calls:
@@ -961,12 +961,12 @@ def test_q05_write_lock_wait_timeout_does_not_touch_other_threads_connection():
         assert elapsed < 3.0, elapsed
 
         # B's lock-wait expiries never poisoned A's connection.
-        assert store.check(["gated/r4"], timeout_ms=500) is True
-        store.set_bytes("x/r4", b"ok", timeout_ms=500)
-        assert store.get_bytes("x/r4", timeout_ms=500) == b"ok"
+        assert store.check(["gated/kv"], timeout_ms=500) is True
+        store.set_bytes("x/kv", b"ok", timeout_ms=500)
+        assert store.get_bytes("x/kv", timeout_ms=500) == b"ok"
 
 
-def test_q05_slow_write_with_timeout_fails_bounded_and_drops_connection():
+def test_slow_write_with_timeout_fails_bounded_and_drops_connection():
     """A server that stops reading the SET payload leaves the client's large
     frame unsent; set_bytes(timeout_ms=5) must fail near 5 ms with a
     non-timeout deadline error and drop the (possibly partial) connection so
@@ -977,7 +977,7 @@ def test_q05_slow_write_with_timeout_fails_bounded_and_drops_connection():
 
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.set_bytes("big/r4", payload, timeout_ms=5)
+            store.set_bytes("big/kv", payload, timeout_ms=5)
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(excinfo, mentions=("SET", "deadline"))
         assert "5" in message, message
@@ -985,22 +985,22 @@ def test_q05_slow_write_with_timeout_fails_bounded_and_drops_connection():
 
         # The send expired mid-frame: the dirty connection is dropped.
         with pytest.raises(RuntimeError) as excinfo:
-            store.get_bytes("anything/r4", timeout_ms=200)
+            store.get_bytes("anything/kv", timeout_ms=200)
         assert "unavailable" in str(excinfo.value).lower()
         assert "timed out" not in str(excinfo.value).lower()
 
 
-def test_q05_compare_set_default_timeout_uses_min_store_timeout_and_is_bounded():
+def test_compare_set_default_timeout_uses_min_store_timeout_and_is_bounded():
     """Omitted timeout_ms for compare_set is not unbounded: it uses
     min(store timeout, 1000 ms). Here the store timeout is 250 ms and the
     server stalls the response; the call fails near 250 ms."""
     with _wire_pair(timeout=0.25) as (server, store):
-        server.data[b"/race/r4"] = b"OPEN"
+        server.data[b"/race/kv"] = b"OPEN"
         server.gate_compare_once = True
 
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.compare_set("race/r4", b"OPEN", b"COMMIT")
+            store.compare_set("race/kv", b"OPEN", b"COMMIT")
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(
             excinfo, mentions=("COMPARE_SET", "deadline")
@@ -1008,25 +1008,25 @@ def test_q05_compare_set_default_timeout_uses_min_store_timeout_and_is_bounded()
         assert "250" in message, message
         assert 0.15 <= elapsed < 1.0, elapsed
         assert server.compare_started.is_set()
-        assert server.data[b"/race/r4"] == b"COMMIT"
+        assert server.data[b"/race/kv"] == b"COMMIT"
 
         server.release_compare.set()
         with pytest.raises(RuntimeError) as excinfo:
-            store.get_bytes("race/r4", timeout_ms=200)
+            store.get_bytes("race/kv", timeout_ms=200)
         assert "unavailable" in str(excinfo.value).lower()
 
 
-def test_q05_delete_key_default_and_explicit_timeout_are_bounded():
+def test_delete_key_default_and_explicit_timeout_are_bounded():
     """delete_key: omitted timeout uses min(store timeout, 1000 ms); an
     explicit timeout_ms shares the same total-deadline contract."""
     # Default bound: store timeout 250 ms, gated response.
     with _wire_pair(timeout=0.25) as (server, store):
-        server.data[b"/gone/r4"] = b"value"
+        server.data[b"/gone/kv"] = b"value"
         server.gate_delete_key_once = True
 
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.delete_key("gone/r4")
+            store.delete_key("gone/kv")
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(
             excinfo, mentions=("DELETE_KEY", "deadline")
@@ -1034,27 +1034,27 @@ def test_q05_delete_key_default_and_explicit_timeout_are_bounded():
         assert "250" in message, message
         assert 0.15 <= elapsed < 1.0, elapsed
         assert server.delete_key_started.is_set()
-        assert b"/gone/r4" not in server.data
+        assert b"/gone/kv" not in server.data
         server.release_delete_key.set()
         with pytest.raises(RuntimeError) as excinfo:
-            store.get_bytes("gone/r4", timeout_ms=200)
+            store.get_bytes("gone/kv", timeout_ms=200)
         assert "unavailable" in str(excinfo.value).lower()
 
         # A fresh store on the same (now ungated) server sees the deletion.
         store2 = _raw_store(server.port, is_server=False, num_workers=1, timeout=5.0)
         try:
-            assert store2.delete_key("gone/r4", timeout_ms=500) is False
+            assert store2.delete_key("gone/kv", timeout_ms=500) is False
         finally:
             store2 = None
             gc.collect()
 
     # Explicit timeout: store timeout 5 s, gated response, timeout_ms=80.
     with _wire_pair(timeout=5.0) as (server, store):
-        server.data[b"/gone/r4"] = b"value"
+        server.data[b"/gone/kv"] = b"value"
         server.gate_delete_key_once = True
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.delete_key("gone/r4", timedelta(milliseconds=80))
+            store.delete_key("gone/kv", timedelta(milliseconds=80))
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(
             excinfo, mentions=("DELETE_KEY", "deadline")
@@ -1064,10 +1064,10 @@ def test_q05_delete_key_default_and_explicit_timeout_are_bounded():
         server.release_delete_key.set()
 
 
-def test_q05_delete_prefix_default_and_explicit_timeout_are_bounded():
+def test_delete_prefix_default_and_explicit_timeout_are_bounded():
     """delete_prefix follows the same bounded total-deadline contract (default
     min(store timeout, 1000 ms); explicit timeout_ms/timedelta)."""
-    prefix = b"/xoscar/n/r4/attempt"
+    prefix = b"/xoscar/n/kv/attempt"
 
     with _wire_pair(timeout=0.25) as (server, store):
         server.data[prefix + b"/a"] = b"1"
@@ -1076,7 +1076,7 @@ def test_q05_delete_prefix_default_and_explicit_timeout_are_bounded():
 
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.delete_prefix("xoscar/n/r4/attempt")
+            store.delete_prefix("xoscar/n/kv/attempt")
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(
             excinfo, mentions=("DELETE_PREFIX", "deadline")
@@ -1088,7 +1088,7 @@ def test_q05_delete_prefix_default_and_explicit_timeout_are_bounded():
         assert prefix + b"/b" not in server.data
         server.release_delete_prefix.set()
         with pytest.raises(RuntimeError) as excinfo:
-            store.get_bytes("xoscar/n/r4/attempt/a", timeout_ms=200)
+            store.get_bytes("xoscar/n/kv/attempt/a", timeout_ms=200)
         assert "unavailable" in str(excinfo.value).lower()
 
     with _wire_pair(timeout=5.0) as (server, store):
@@ -1096,7 +1096,7 @@ def test_q05_delete_prefix_default_and_explicit_timeout_are_bounded():
         server.gate_delete_prefix_once = True
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.delete_prefix("xoscar/n/r4/attempt", timedelta(milliseconds=80))
+            store.delete_prefix("xoscar/n/kv/attempt", timedelta(milliseconds=80))
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(
             excinfo, mentions=("DELETE_PREFIX", "deadline")
@@ -1106,13 +1106,13 @@ def test_q05_delete_prefix_default_and_explicit_timeout_are_bounded():
         server.release_delete_prefix.set()
 
 
-def test_q05_set_bytes_default_timeout_uses_min_store_timeout_and_is_bounded():
+def test_set_bytes_default_timeout_uses_min_store_timeout_and_is_bounded():
     """Omitted timeout_ms for set_bytes is bounded by min(store timeout,
     1000 ms) too (here 250 ms): while another thread holds the connection in
     a gated GET, set_bytes with no timeout fails near 250 ms with a lock-wait
     deadline error, without touching the other thread's connection."""
     with _wire_pair(timeout=0.25) as (server, store):
-        server.data[b"/gated/r4"] = b"gated-payload"
+        server.data[b"/gated/kv"] = b"gated-payload"
         server.gate_get_once = True
         result_a = {}
 
@@ -1121,7 +1121,7 @@ def test_q05_set_bytes_default_timeout_uses_min_store_timeout_and_is_bounded():
             try:
                 result_a["out"] = (
                     "ok",
-                    store.get_bytes("gated/r4", timeout_ms=1000),
+                    store.get_bytes("gated/kv", timeout_ms=1000),
                     time.monotonic() - t0,
                 )
             except BaseException as e:  # noqa: BLE001
@@ -1138,7 +1138,7 @@ def test_q05_set_bytes_default_timeout_uses_min_store_timeout_and_is_bounded():
 
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.set_bytes("blocked/r4", b"y")
+            store.set_bytes("blocked/kv", b"y")
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(excinfo, mentions=("SET", "deadline"))
         assert "250" in message, message
@@ -1151,10 +1151,10 @@ def test_q05_set_bytes_default_timeout_uses_min_store_timeout_and_is_bounded():
         assert not thread_a.is_alive()
         assert result_a["out"][0] == "ok", result_a["out"]
         assert result_a["out"][1] == b"gated-payload"
-        assert store.check(["gated/r4"], timeout_ms=500) is True
+        assert store.check(["gated/kv"], timeout_ms=500) is True
 
 
-def test_q05_new_write_binding_signatures_accept_timeout_forms(unused_tcp_port):
+def test_new_write_binding_signatures_accept_timeout_forms(unused_tcp_port):
     """Binding surface: set/set_bytes/compare_set/delete_key/delete_prefix
     accept numeric ms or datetime.timedelta (and keyword timeout_ms); output
     types stay None/bytes/bool/int; a bad timeout type is a TypeError."""
@@ -1164,21 +1164,21 @@ def test_q05_new_write_binding_signatures_accept_timeout_forms(unused_tcp_port):
             store = _raw_store(
                 unused_tcp_port, is_server=False, num_workers=1, timeout=5.0
             )
-            assert store.set_bytes("k/r4", b"v", timeout_ms=500) is None
-            assert store.set_bytes("k/r4", b"w", timedelta(milliseconds=500)) is None
-            assert store.get_bytes("k/r4") == b"w"
-            assert store.compare_set("k/r4", b"w", b"z", timeout_ms=500.0) == b"z"
+            assert store.set_bytes("k/kv", b"v", timeout_ms=500) is None
+            assert store.set_bytes("k/kv", b"w", timedelta(milliseconds=500)) is None
+            assert store.get_bytes("k/kv") == b"w"
+            assert store.compare_set("k/kv", b"w", b"z", timeout_ms=500.0) == b"z"
             assert (
-                store.compare_set("k/r4", b"z", b"q", timedelta(milliseconds=500))
+                store.compare_set("k/kv", b"z", b"q", timedelta(milliseconds=500))
                 == b"q"
             )
-            assert store.delete_key("k/r4", timeout_ms=500) is True
-            assert store.delete_key("k/r4", timedelta(milliseconds=500)) is False
-            assert store.delete_prefix("no/such/r4", timeout_ms=500) == 0
-            assert store.delete_prefix("no/such/r4", timedelta(milliseconds=500)) == 0
-            assert store.set("legacy/r4", list("abc"), timeout_ms=500) is None
-            assert store.get("legacy/r4") == list("abc")
-            assert store.delete_key("legacy/r4", timeout_ms=500) is True
+            assert store.delete_key("k/kv", timeout_ms=500) is True
+            assert store.delete_key("k/kv", timedelta(milliseconds=500)) is False
+            assert store.delete_prefix("no/such/kv", timeout_ms=500) == 0
+            assert store.delete_prefix("no/such/kv", timedelta(milliseconds=500)) == 0
+            assert store.set("legacy/kv", list("abc"), timeout_ms=500) is None
+            assert store.get("legacy/kv") == list("abc")
+            assert store.delete_key("legacy/kv", timeout_ms=500) is True
 
             for bad in (
                 lambda: store.set_bytes("k", b"v", timeout_ms="nope"),
@@ -1195,18 +1195,18 @@ def test_q05_new_write_binding_signatures_accept_timeout_forms(unused_tcp_port):
 
 
 # ---------------------------------------------------------------------------
-# Q06 -- delete_prefix and bounded control-record retention
+# delete_prefix and bounded control-record retention
 # ---------------------------------------------------------------------------
 
 
-def test_q06_delete_prefix_real_tcpstore_removes_attempt_tree_and_gloo_keys(
+def test_delete_prefix_real_tcpstore_removes_attempt_tree_and_gloo_keys(
     unused_tcp_port,
 ):
     """Real C++ daemon: delete_prefix removes every key under the attempt
     prefix, including Gloo rendezvous internal keys written through a
     PrefixStore, while leaving a sibling prefix ('.../fp2') and unrelated keys
     intact. Returns the count; a second call returns 0."""
-    base = "xoscar/nonce-q06/attempt/gloo/fp0123456789abcdef"
+    base = "xoscar/nonce-cleanup/attempt/gloo/fp0123456789abcdef"
     with _real_store_pair(unused_tcp_port) as (server, _client):
         server.set_bytes(base + "/meta", b"meta")
         server.set_bytes(base + "/decision", b"decision")
@@ -1256,12 +1256,12 @@ def test_q06_delete_prefix_real_tcpstore_removes_attempt_tree_and_gloo_keys(
         assert server.check(["exact-prefix"]) is False
 
 
-def test_q06_delete_prefix_stalled_response_is_bounded_and_never_reads_late_reply():
+def test_delete_prefix_stalled_response_is_bounded_and_never_reads_late_reply():
     """A gated DELETE_PREFIX response: the server has already erased the keys,
     the client's total deadline expires, the dirty connection is dropped, and
     the late count reply is never consumed. A fresh store can prune again."""
     with _wire_pair() as (server, store):
-        prefix = b"/xoscar/n/r4/attempt/gloo/fp"
+        prefix = b"/xoscar/n/kv/attempt/gloo/fp"
         server.data[prefix + b"/a"] = b"1"
         server.data[prefix + b"/b"] = b"2"
         sibling = prefix[:-2] + b"q/keep"  # .../fq/keep: not a prefix match
@@ -1270,7 +1270,7 @@ def test_q06_delete_prefix_stalled_response_is_bounded_and_never_reads_late_repl
 
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.delete_prefix("xoscar/n/r4/attempt/gloo/fp", timeout_ms=80)
+            store.delete_prefix("xoscar/n/kv/attempt/gloo/fp", timeout_ms=80)
         elapsed = time.monotonic() - t0
         message = _assert_non_timeout_error(
             excinfo, mentions=("DELETE_PREFIX", "deadline")
@@ -1291,7 +1291,7 @@ def test_q06_delete_prefix_stalled_response_is_bounded_and_never_reads_late_repl
         store2 = _raw_store(server.port, is_server=False, num_workers=1, timeout=5.0)
         try:
             assert (
-                store2.delete_prefix("xoscar/n/r4/attempt/gloo/fp", timeout_ms=500) == 0
+                store2.delete_prefix("xoscar/n/kv/attempt/gloo/fp", timeout_ms=500) == 0
             )
             assert store2.get_bytes(sibling[1:].decode(), timeout_ms=500) == b"3"
         finally:
@@ -1299,22 +1299,22 @@ def test_q06_delete_prefix_stalled_response_is_bounded_and_never_reads_late_repl
             gc.collect()
 
 
-def test_q06_delete_prefix_unsupported_server_is_non_timeout():
+def test_delete_prefix_unsupported_server_is_non_timeout():
     """A legacy custom server that does not know DELETE_PREFIX (opcode 12)
     closes the connection; the client reports a non-timeout RuntimeError and
     leaves the store unusable. No keys are removed by such a server."""
     with _wire_pair() as (server, store):
-        server.data[b"/xoscar/n/r4/attempt/a"] = b"1"
+        server.data[b"/xoscar/n/kv/attempt/a"] = b"1"
         server.unsupported_delete_prefix = True
 
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
-            store.delete_prefix("xoscar/n/r4/attempt", timeout_ms=500)
+            store.delete_prefix("xoscar/n/kv/attempt", timeout_ms=500)
         elapsed = time.monotonic() - t0
         _assert_non_timeout_error(excinfo, mentions=("DELETE_PREFIX",))
         assert elapsed < 0.5, elapsed
-        assert server.data[b"/xoscar/n/r4/attempt/a"] == b"1"
+        assert server.data[b"/xoscar/n/kv/attempt/a"] == b"1"
 
         with pytest.raises(RuntimeError) as excinfo:
-            store.get_bytes("xoscar/n/r4/attempt/a", timeout_ms=200)
+            store.get_bytes("xoscar/n/kv/attempt/a", timeout_ms=200)
         assert "unavailable" in str(excinfo.value).lower()

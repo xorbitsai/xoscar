@@ -11,26 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for the fourth review (Q01-Q07).
+"""Session coordination across group creation, retries and teardown.
 
-* Q01: real C++ TCPStore clients + a local TCPStore wire server; a single lost
-  commit response drops the client's primary connection, so the coordinator
-  must recover the terminal decision over a fresh read-only connection
-  (``get_recovered``) and publish an execute confirmation; when recovery is
-  impossible nobody enters native init.
-* Q02: participant-confirmed rounds (arrive/<rank>), token published before
-  preparation, bounded same-reason propagation, no cross-round joining on an
-  early coordinator retry.
-* Q03: session.close linearization blocks new work on existing/held PGs,
-  get()/has()/submit; queued executor work still drains.
-* Q04: a connection-dropping short CHECK timeout marks the session failed
-  rather than retryable; healthy NOT_READY stays retryable.
-* Q05: wait releases the store lock between complete CHECK exchanges; control
-  writes/CAS carry the remaining attempt budget.
-* Q06: bounded attempt-record retention with done/<rank> markers + pruning.
-* Q07: Windows/Linux C-integer dtype aliases (np.intc/np.uintc, dtype "i") are
-  canonicalized before dispatch/bitwise checks.
-"""
+Cover token publication, member confirmation, recovery after a lost
+commit response, bounded store operations and attempt record retention.
+Also check dtype aliases across Gloo and the NCCL mock."""
 from __future__ import annotations
 
 import contextlib
@@ -56,6 +41,7 @@ from ..session import (
 )
 from ._helpers import assert_store_lock_deadline, find_free_port
 from ._nccl_mock import NativeBytesFakeStore, RecordingStore
+from .test_group_concurrency import _run_capture
 from .test_nccl_mock import (
     MockRank,
     _run_concurrent,
@@ -63,14 +49,13 @@ from .test_nccl_mock import (
     make_cluster,
     member_fingerprint,
 )
-from .test_review_r2_fixes import _run_capture
 
 
 # ---------------------------------------------------------------------------
-# Local TCPStore wire server (Q01)
+# Local TCPStore wire server
 # ---------------------------------------------------------------------------
 class _WireStoreServer:
-    """Minimal thread-per-connection TCPStore wire server for Q01.
+    """Minimal thread-per-connection TCPStore wire server for decision recovery.
 
     Supports SET, COMPARE_SET, GET, ADD, CHECK, GETNUMKEYS, DELETE_KEY and
     DELETE_PREFIX.  A commit COMPARE_SET can be armed to apply-then-drop,
@@ -310,7 +295,7 @@ def _wire_cluster(server, *, count=2, timeout=0.6):
 
 
 # ---------------------------------------------------------------------------
-# Q01 — one lost commit response over real TCPStore
+# one lost commit response over real TCPStore
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "mode,delay,stop,expect_ok,min_elapsed,max_elapsed",
@@ -322,7 +307,7 @@ def _wire_cluster(server, *, count=2, timeout=0.6):
         ("apply", 0.0, True, False, 0.2, 3.0),
     ],
 )
-def test_q01_lost_commit_response_real_tcpstore(
+def test_lost_commit_response_real_tcpstore(
     mode, delay, stop, expect_ok, min_elapsed, max_elapsed
 ):
     server = _WireStoreServer()
@@ -370,13 +355,13 @@ def test_q01_lost_commit_response_real_tcpstore(
 
 
 # ---------------------------------------------------------------------------
-# Q02 — caller-confirmed rounds; preparation failure propagation/retry
+# caller-confirmed rounds; preparation failure propagation/retry
 # ---------------------------------------------------------------------------
-def test_q02_preparation_failure_propagates_same_reason_boundedly():
+def test_preparation_failure_propagates_same_reason_boundedly():
     ranks, store = make_cluster(2, timeout=1.2)
 
     def boom():
-        raise RuntimeError("simulated Q02 get_unique_id failure")
+        raise RuntimeError("simulated get_unique_id failure")
 
     ranks[0].nccl.get_unique_id = boom
 
@@ -391,8 +376,8 @@ def test_q02_preparation_failure_propagates_same_reason_boundedly():
     )
     elapsed = time.monotonic() - t0
     assert all(r[0] == "err" for r in results), results
-    assert "simulated Q02 get_unique_id failure" in results[0][2], results[0]
-    assert "simulated Q02 get_unique_id failure" in results[1][2], results[1]
+    assert "simulated get_unique_id failure" in results[0][2], results[0]
+    assert "simulated get_unique_id failure" in results[1][2], results[1]
     # bounded by round preparation failure, not the 1.2 s token timeout
     assert elapsed < 0.8, elapsed
     for env in ranks:
@@ -409,14 +394,14 @@ def test_q02_preparation_failure_propagates_same_reason_boundedly():
         store.data[f"xoscar/{nonce}/nccl/{fp}/t{token}/decision"].decode("utf-8")
     )
     assert decision["decision"] == "abort"
-    assert "simulated Q02 get_unique_id failure" in decision["reason"]
+    assert "simulated get_unique_id failure" in decision["reason"]
     for env in ranks:
         with contextlib.suppress(Exception):
             env.session.close(timeout=1.0)
 
 
-def test_q02_early_coordinator_retry_does_not_cross_rounds():
-    """Review Q02: rank 1 is waiting in round A; coordinator A preparation
+def test_early_coordinator_retry_does_not_cross_rounds():
+    """Rank 1 is waiting in round A; coordinator A preparation
     fails; the coordinator alone starts retry B early.  Rank 1 must fail round
     A (same reason) and must NOT join B; B has no participant confirmation and
     must abort (no construction), because B is a different logical round."""
@@ -495,7 +480,7 @@ def test_q02_early_coordinator_retry_does_not_cross_rounds():
             env.session.close(timeout=1.0)
 
 
-def test_q02_late_member_first_call_can_join_waiting_retry(monkeypatch):
+def test_late_member_first_call_can_join_waiting_retry(monkeypatch):
     """A late member that was never waiting in round A (A times out without
     any arrival) may join the coordinator's newer waiting round B on its first
     call; both construct together in B."""
@@ -537,7 +522,7 @@ def test_q02_late_member_first_call_can_join_waiting_retry(monkeypatch):
                 env.session.close(timeout=1.0)
 
 
-def test_q02_all_members_fail_round_a_then_retry_b_succeeds():
+def test_all_members_fail_round_a_then_retry_b_succeeds():
     ranks, store = make_cluster(2, timeout=0.5)
     orig = ranks[0].nccl.get_unique_id
     calls = {"n": 0}
@@ -568,9 +553,9 @@ def test_q02_all_members_fail_round_a_then_retry_b_succeeds():
 
 
 # ---------------------------------------------------------------------------
-# Q03 — close linearization blocks new work on existing/held groups
+# close linearization blocks new work on existing/held groups
 # ---------------------------------------------------------------------------
-def test_q03_close_timeout_still_blocks_existing_and_held_groups():
+def test_close_timeout_still_blocks_existing_and_held_groups():
     from .test_nccl_mock import _run_concurrent as run_threads
 
     ranks, store = make_cluster(3, timeout=0.4)
@@ -638,7 +623,7 @@ def test_q03_close_timeout_still_blocks_existing_and_held_groups():
                 env.session.close(timeout=1.0)
 
 
-def test_q03_accepted_executor_work_drains_while_new_work_is_rejected():
+def test_accepted_executor_work_drains_while_new_work_is_rejected():
     """Gloo world-1: a task accepted by the executor before close must finish;
     a task submitted after close starts is rejected; close completes after drain."""
     import asyncio
@@ -699,10 +684,10 @@ def test_q03_accepted_executor_work_drains_while_new_work_is_rejected():
 
 
 # ---------------------------------------------------------------------------
-# Q04 — short-budget connection loss is a control failure, not retryable
+# short-budget connection loss is a control failure, not retryable
 # ---------------------------------------------------------------------------
-def test_q04_4ms_stalled_check_drops_connection_and_fails_session():
-    from .test_review_r2_store import _FakeCheckServer, _gated_store
+def test_4ms_stalled_check_drops_connection_and_fails_session():
+    from .test_tcp_store_deadlines import _FakeCheckServer, _gated_store
 
     server = _FakeCheckServer()
     gate_store = None
@@ -745,7 +730,7 @@ def test_q04_4ms_stalled_check_drops_connection_and_fails_session():
         assert "control" in message.lower(), message
         assert "timed out" not in message.lower(), message
         assert elapsed < 0.3, elapsed
-        # Q04: the connection was dropped by the native timeout, so the first
+        # the connection was dropped by the native timeout, so the first
         # failure MUST mark the session closed/control-failed, not retryable.
         assert env.session._control_failure is not None
         assert env.session.closed is True
@@ -763,7 +748,7 @@ def test_q04_4ms_stalled_check_drops_connection_and_fails_session():
         server.close()
 
 
-def test_q04_healthy_not_ready_at_4ms_stays_retryable_and_reusable():
+def test_healthy_not_ready_at_4ms_stays_retryable_and_reusable():
     server = _WireStoreServer()
     client = None
     try:
@@ -781,9 +766,9 @@ def test_q04_healthy_not_ready_at_4ms_stays_retryable_and_reusable():
 
 
 # ---------------------------------------------------------------------------
-# Q05 — wait releases the store lock; control writes/CAS bounded by budget
+# wait releases the store lock; control writes/CAS bounded by budget
 # ---------------------------------------------------------------------------
-def test_q05_wait_releases_store_lock_for_same_store_writer():
+def test_wait_releases_store_lock_for_same_store_writer():
     port = find_free_port()
     server = create_host_store("127.0.0.1", port, 0, 1, 2.0)
     client = None
@@ -807,7 +792,7 @@ def test_q05_wait_releases_store_lock_for_same_store_writer():
         set_elapsed = time.monotonic() - t0
         th.join(3.0)
         assert not th.is_alive()
-        # Before Q05 this waited ~328 ms until the waiter timed out at 360 ms.
+        # Previously this waited ~328 ms until the waiter timed out at 360 ms.
         assert set_elapsed < 0.15, set_elapsed
         assert out["wait"][0] == "ok", out
         assert out["wait"][1] < 0.30, out
@@ -820,7 +805,7 @@ def test_q05_wait_releases_store_lock_for_same_store_writer():
         gc.collect()
 
 
-def test_q05_infinite_wait_does_not_block_same_store_writer():
+def test_infinite_wait_does_not_block_same_store_writer():
     port = find_free_port()
     server = create_host_store("127.0.0.1", port, 0, 1, 2.0)
     client = None
@@ -855,8 +840,8 @@ def test_q05_infinite_wait_does_not_block_same_store_writer():
         gc.collect()
 
 
-def test_q05_control_write_lock_wait_is_bounded():
-    from .test_review_r2_store import _gated_store, _GatedGetServer
+def test_control_write_lock_wait_is_bounded():
+    from .test_tcp_store_deadlines import _gated_store, _GatedGetServer
 
     server = _GatedGetServer()
     store = None
@@ -899,7 +884,7 @@ def test_q05_control_write_lock_wait_is_bounded():
         server.close()
 
 
-def test_q05_attempt_deadline_covers_publication_writes_and_cas():
+def test_attempt_deadline_covers_publication_writes_and_cas():
     """The coordinator budget starts at entry; its metadata SET gets the
     remaining ms budget (not an unbounded queue/send), and the commit CAS also
     receives a remaining timeout.  A SET that blocks for its received budget
@@ -960,9 +945,9 @@ def test_q05_attempt_deadline_covers_publication_writes_and_cas():
 
 
 # ---------------------------------------------------------------------------
-# Q06 — bounded retention of attempt control records
+# bounded retention of attempt control records
 # ---------------------------------------------------------------------------
-def test_q06_repeated_group_creation_and_drop_keeps_records_bounded():
+def test_repeated_group_creation_and_drop_keeps_records_bounded():
     # 3 ranks: [0,1] is a real subgroup distinct from the 3-rank default group.
     ranks, store = make_cluster(3, timeout=1.0)
     try:
@@ -980,7 +965,7 @@ def test_q06_repeated_group_creation_and_drop_keeps_records_bounded():
             )
             assert res == [True, True], (i, res)
         final = len(store.data)
-        # Without Q06 pruning this grew to ~134 keys after 25 cycles.
+        # Without pruning this grew to ~134 keys after 25 cycles.
         assert final < max(baseline * 3, 50), (baseline, final)
         nonce = ranks[0].session.nonce
         fp = member_fingerprint((0, 1))
@@ -1007,13 +992,13 @@ def test_q06_repeated_group_creation_and_drop_keeps_records_bounded():
 
 
 # ---------------------------------------------------------------------------
-# Q07 — platform C-integer dtype aliases canonicalized
+# platform C-integer dtype aliases canonicalized
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "alias,expected",
     [("i", np.int32), ("I", np.uint32), ("intc", np.int32), ("uintc", np.uint32)],
 )
-def test_q07_c_integer_alias_dtypes_are_canonicalized(alias, expected):
+def test_c_integer_alias_dtypes_are_canonicalized(alias, expected):
     a = np.ones(2, dtype=alias)
     info = collective_utils.resolve_buffer(
         a, op="allreduce", name="send_data", backend="gloo"
@@ -1043,7 +1028,7 @@ def test_q07_c_integer_alias_dtypes_are_canonicalized(alias, expected):
         )
 
 
-def test_q07_alias_dtype_end_to_end_real_gloo_and_bitwise():
+def test_alias_dtype_end_to_end_real_gloo_and_bitwise():
     session = CollectiveSession(
         master_ip="127.0.0.1",
         master_port=find_free_port(),
@@ -1071,7 +1056,7 @@ def test_q07_alias_dtype_end_to_end_real_gloo_and_bitwise():
             session.close(timeout=2.0)
 
 
-def test_q05_commit_cas_receives_remaining_attempt_budget():
+def test_commit_cas_receives_remaining_attempt_budget():
     base = NativeBytesFakeStore()
     proxies = [RecordingStore(base) for _ in range(2)]
     ranks = [MockRank(r, 2, proxies[r], timeout=0.5) for r in range(2)]
@@ -1103,7 +1088,7 @@ def test_q05_commit_cas_receives_remaining_attempt_budget():
                 env.session.close(timeout=1.0)
 
 
-def test_q07_alias_dtype_flows_through_nccl_mock_data_path():
+def test_alias_dtype_flows_through_nccl_mock_data_path():
     from .test_nccl_mock import make_single
 
     env, pg, adapter, rec = make_single()

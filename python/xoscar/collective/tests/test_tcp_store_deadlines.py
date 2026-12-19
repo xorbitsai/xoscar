@@ -1,9 +1,9 @@
 # Copyright 2026 XProbe Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""Regression tests for review finding R03 (TCPStore wait protocol).
+"""TCPStore deadlines, lock contention and late replies.
 
-R03: ``TCPStore::doWait`` used the WAIT request with a socket receive timeout.
+``TCPStore::doWait`` used the WAIT request with a socket receive timeout.
 WAIT registers a server-side waiter whose STOP_WAITING reply carries no request
 id; after a client-side timeout the stale reply stayed on the connection and
 the next wait consumed it as its own success.  ``doWait`` now polls the
@@ -215,9 +215,9 @@ class _GatedGetServer(_FakeCheckServer):
         super().__init__()
         self.get_started = threading.Event()
         self.release_get = threading.Event()
-        # Optional split-response delays (S04): header is sent after
+        # Optional split-response delays: header is sent after
         # header_delay, payload after body_delay. Default 0 preserves the
-        # single-gate behavior used by the earlier R03-E tests.
+        # single-gate behavior used by the gated GET tests.
         self.header_delay = 0.0
         self.body_delay = 0.0
 
@@ -297,8 +297,8 @@ def _assert_times_out(store, keys, timeout, *, min_ratio=0.6):
     return elapsed, message
 
 
-def test_r03_exact_repro_does_not_poison_either_connection(unused_tcp_port):
-    """Exact review repro, on both the server's and the client's connection.
+def test_late_key_after_wait_timeout_does_not_poison_either_connection(unused_tcp_port):
+    """Late publication must not affect the next wait on either connection.
 
     wait(a) times out, a is published late, then wait(missing) must still time
     out (previously it returned success immediately); after missing is really
@@ -347,11 +347,10 @@ def test_r03_exact_repro_does_not_poison_either_connection(unused_tcp_port):
             _assert_times_out(store, [missing], 0.04)
 
 
-def test_r03_three_rounds_of_late_keys_never_satisfy_the_next_wait(unused_tcp_port):
+def test_three_rounds_of_late_keys_never_satisfy_the_next_wait(unused_tcp_port):
     """Three consecutive timeout -> late-publish -> absent-key rounds.
 
-    The review observed all three rounds report a false success; each round
-    here must time out for the never-published key and only succeed once it is
+    Each round must time out for the never-published key and only succeed once it is
     actually written.
     """
     with _host_store_pair(unused_tcp_port) as (server, client):
@@ -706,7 +705,7 @@ def test_session_store_check_passes_remaining_budget_to_bounded_check():
 
 
 def test_run_attempt_is_bounded_when_its_native_check_stalls():
-    """R01/R02 run_attempt local deadlines must survive a stalled peer: the
+    """run_attempt local deadlines must survive a stalled peer: the
     attempt's `store_check` receives the remaining budget, the native CHECK
     times out, and the member reports a control error instead of hanging."""
     from .test_nccl_mock import make_cluster
@@ -778,7 +777,7 @@ def test_run_attempt_is_bounded_when_its_native_check_stalls():
 
 
 def test_gated_get_explicit_timeout_is_bounded_and_resets_connection():
-    """R03-E: CHECK READY then a gated GET must still respect the read budget:
+    """CHECK READY then a gated GET must still respect the read budget:
     get_bytes(timeout_ms=80) raises a non-timeout RuntimeError within <0.4 s,
     drops the dirty connection and the late payload is never consumed."""
     server = _GatedGetServer()
@@ -1038,7 +1037,7 @@ def test_session_store_get_bytes_passes_remaining_budget_to_get():
 
 
 def test_run_attempt_is_bounded_when_its_native_get_stalls():
-    """R01/R02 attempt deadlines must also survive a peer that stalls AFTER the
+    """Attempt deadlines must also survive a peer that stalls AFTER the
     READY CHECK: the token read is a gated native GET bounded by the remaining
     attempt budget, so run_attempt reports a control error in time."""
     from .test_nccl_mock import make_cluster
@@ -1113,7 +1112,7 @@ def test_run_attempt_is_bounded_when_its_native_get_stalls():
 
 
 def test_segmented_gated_get_enforces_total_deadline():
-    """S04: a 65 ms header + 65 ms body GET must not succeed under an 80 ms
+    """A 65 ms header + 65 ms body GET must not succeed under an 80 ms
     total budget: get_bytes(timeout_ms=80) fails in <~0.2 s, drops the
     half-frame connection, and the late payload is never read. The same
     segmented response succeeds under timeout_ms=500."""
@@ -1183,7 +1182,7 @@ def test_segmented_gated_get_enforces_total_deadline():
 
 
 def test_lock_contention_bounds_check_and_wait_by_total_deadline():
-    """S04: the three 30 ms operations must time out while A holds the lock."""
+    """The three 30 ms operations must time out while A holds the lock."""
     server = _GatedGetServer()
     store = None
     try:
@@ -1250,7 +1249,7 @@ def test_lock_contention_bounds_check_and_wait_by_total_deadline():
 
 
 def test_compare_set_atomic_race_and_sequential_mismatch(unused_tcp_port):
-    """S01 binding: compare_set is atomic on the server daemon across two
+    """compare_set is atomic on the server daemon across two
     connections/threads; exactly one OPEN->A/B racer wins and the loser sees
     the winner's value. Sequential mismatch leaves the value unchanged."""
     with _host_store_pair(unused_tcp_port) as (server, client):
@@ -1299,7 +1298,7 @@ def test_compare_set_atomic_race_and_sequential_mismatch(unused_tcp_port):
 def test_legacy_get_returns_char_list_and_default_key_wait_is_store_timeout(
     unused_tcp_port,
 ):
-    """S06: the legacy get returns list[str] (one 1-char string per byte), and
+    """The legacy get returns list[str] (one 1-char string per byte), and
     without timeout_ms the key-appearance wait uses the full store timeout
     (1.25 s here), not the 1 s response-receive cap."""
     with _host_store_pair(unused_tcp_port, timeout=1.25) as (server, client):

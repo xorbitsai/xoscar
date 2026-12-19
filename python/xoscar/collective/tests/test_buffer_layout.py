@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for review-round-2 findings R08 and R11 (utils validation).
+"""Buffer address ranges and CUDA array interface stride validation.
 
-R08: a non-empty CUDA buffer with pointer 0 must be rejected before any
+A non-empty CUDA buffer with pointer 0 must be rejected before any
 native/adapter call; the addressed byte range must fit the signed 64-bit
 pointer range; true zero-length buffers may keep a null pointer and
 non-participating placeholders are still ignored.
 
-R11: CUDA-array-interface stride validation must ignore the stride of
+CUDA-array-interface stride validation must ignore the stride of
 dimensions with length <= 1 (and any stride values of zero-element arrays),
 because those strides do not change element order.  CuPy 14 exports
 ``strides=None`` for C-contiguous arrays even when a length-1 dimension of a
@@ -128,9 +128,9 @@ def _check_null_pointer_message(excinfo: pytest.ExceptionInfo, *, name: str) -> 
 
 
 # ---------------------------------------------------------------------------
-# R08 — null pointer and 64-bit address range
+# null pointer and 64-bit address range
 # ---------------------------------------------------------------------------
-def test_r08_nonempty_null_pointer_rejected_for_send_and_recv():
+def test_nonempty_null_pointer_rejected_for_send_and_recv():
     null = _device((4,), ptr=0)
     good_send = _device((4,), ptr=0x1000)
     good_recv = _device((4,), ptr=0x2000)
@@ -161,7 +161,7 @@ def test_r08_nonempty_null_pointer_rejected_for_send_and_recv():
         _check_null_pointer_message(excinfo, name=name)
 
 
-def test_r08_null_pointer_rejected_before_nccl_adapter_is_called():
+def test_null_pointer_rejected_before_nccl_adapter_is_called():
     null = _device((4,), ptr=0, device_id=0)
     good = _device((4,), ptr=0x3000, device_id=0)
     adapter_calls = []
@@ -196,7 +196,7 @@ def test_r08_null_pointer_rejected_before_nccl_adapter_is_called():
     assert adapter_calls == []
 
 
-def test_r08_pointer_plus_nbytes_must_fit_signed_64_bit_range():
+def test_pointer_plus_nbytes_must_fit_signed_64_bit_range():
     # shape (4,) float32 -> 16 bytes.  ptr + 16 == INT64_MAX + 1 is the
     # exclusive end of the last addressable byte and must remain valid.
     last_valid_ptr = _INT64_MAX - 15
@@ -234,7 +234,7 @@ def test_r08_pointer_plus_nbytes_must_fit_signed_64_bit_range():
         )
 
 
-def test_r08_zero_length_null_pointer_is_allowed():
+def test_zero_length_null_pointer_is_allowed():
     empty_send = _device((0,), ptr=0)
     empty_recv = _device((0,), ptr=0)
     sb, rb, *_ = collective_utils.validate_allreduce(
@@ -270,7 +270,7 @@ def test_r08_zero_length_null_pointer_is_allowed():
     assert info.size == 0 and info.ptr == top_ptr and info.nbytes == 0
 
 
-def test_r08_host_numpy_path_also_rejects_null_and_overflowing_pointers():
+def test_host_numpy_path_also_rejects_null_and_overflowing_pointers():
     # ``resolve_buffer`` adds the same defence-in-depth checks for the host
     # numpy path (real ndarrays never have a null pointer for non-empty data,
     # so a subclass exposes a synthetic pointer).  A zero-length numpy array
@@ -302,7 +302,7 @@ def test_r08_host_numpy_path_also_rejects_null_and_overflowing_pointers():
         )
 
 
-def test_r08_nonparticipating_null_pointer_placeholders_still_ignored():
+def test_nonparticipating_null_pointer_placeholders_still_ignored():
     null = _device((4,), ptr=0)
     good = _device((4,), ptr=0x1000)
     recv_good = _device((4,), ptr=0x2000)
@@ -331,9 +331,9 @@ def test_r08_nonparticipating_null_pointer_placeholders_still_ignored():
 
 
 # ---------------------------------------------------------------------------
-# R11 — length-1 dimensions and zero-size layouts
+# length-1 dimensions and zero-size layouts
 # ---------------------------------------------------------------------------
-def test_r11_length_one_dimension_arbitrary_stride_accepted():
+def test_length_one_dimension_arbitrary_stride_accepted():
     # CuPy 14 shape: C-contiguous array with interface strides=None while a
     # length-1 dimension carries an arbitrary object stride.
     send = _device((1, 4), np.float32, ptr=0x1000, attr_strides=(4096, 4))
@@ -375,7 +375,7 @@ def test_r11_length_one_dimension_arbitrary_stride_accepted():
         assert info["size"] == int(np.prod(shape))
 
 
-def test_r11_explicit_interface_strides_ignore_length_one_dimensions():
+def test_explicit_interface_strides_ignore_length_one_dimensions():
     # Non-None interface strides: dimensions with size > 1 still have to
     # match the expected C stride; length-1 dimensions (and attr/interface
     # differences on them) are ignored.
@@ -402,7 +402,7 @@ def test_r11_explicit_interface_strides_ignore_length_one_dimensions():
     assert info["contiguous"] is True
 
 
-def test_r11_noncontiguous_stride_on_multi_element_dim_rejected():
+def test_noncontiguous_stride_on_multi_element_dim_rejected():
     # attr strides (16, 8) for shape (1, 4) float32: the length-4 dimension
     # has stride 8 instead of the required 4 -> elements are not contiguous.
     bad_attr = _device((1, 4), ptr=0x1000, attr_strides=(16, 8))
@@ -445,7 +445,7 @@ def test_r11_noncontiguous_stride_on_multi_element_dim_rejected():
         )
 
 
-def test_r11_zero_size_has_no_stride_constraints():
+def test_zero_size_has_no_stride_constraints():
     # Attr strides that would be non-contiguous for a non-empty array are
     # irrelevant when size == 0.
     zero = _device((0, 4), ptr=0, attr_strides=(999, 123), c_contiguous=True)
@@ -482,7 +482,7 @@ def test_r11_zero_size_has_no_stride_constraints():
     assert collective_utils.is_noop(sb, rb)
 
 
-def test_r11_zero_dim_and_stride_tuple_length_validation():
+def test_zero_dim_and_stride_tuple_length_validation():
     scalar = _device((), np.float32, ptr=0x1000)
     info = collective_utils._validate_device_buffer(
         scalar, op="allreduce", name="send_data", device_id=0, writable=False

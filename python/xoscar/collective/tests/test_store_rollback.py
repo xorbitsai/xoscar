@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from ..session import CollectiveSession
-from .test_review_r4_store import _wire_pair
+from .test_tcp_store_recovery import _wire_pair
 
 
 def test_failed_build_traceback_does_not_keep_listener_alive():

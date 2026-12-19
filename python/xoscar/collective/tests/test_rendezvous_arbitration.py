@@ -11,12 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for the third review (S01-S06).
+"""Group admission under clock skew, lost replies and concurrent rollback.
 
-S01 local-monotonic attempt arbitration / clock skew / coordinator pause;
-S02 NCCL unique-ID preparation before join; S03 short 15-20 ms deadlines;
-S05 rollback under session.close.  S04/S06 are covered by the TCPStore tests.
-"""
+Exercise atomic commit and abort, NCCL ID preparation, short deadlines
+and resource ownership during session shutdown."""
 from __future__ import annotations
 
 import contextlib
@@ -29,15 +27,15 @@ import pytest
 from ..session import CollectiveSession, StoreTimeoutError, store_check
 from ._helpers import find_free_port
 from ._nccl_mock import FakeStore
+from .test_group_concurrency import _run_capture
 from .test_nccl_mock import make_cluster, member_fingerprint
-from .test_review_r2_fixes import _run_capture
 
 
 # ---------------------------------------------------------------------------
-# S01 — local monotonic deadlines + atomic commit/abort arbitration
+# local monotonic deadlines + atomic commit/abort arbitration
 # ---------------------------------------------------------------------------
-def test_s01_member_clock_skew_does_not_split_construction(monkeypatch):
-    """Review repro A: rank 1's wall clock is 320 ms fast; rank 2 joins at
+def test_member_clock_skew_does_not_split_construction(monkeypatch):
+    """Rank 1's wall clock is 320 ms fast; rank 2 joins at
     350 ms of a 400 ms attempt.  Local monotonic budgets must let all three
     commit together (the old wall-clock comparison made rank 1 leave early)."""
     import xoscar.collective.session as sess_mod
@@ -78,8 +76,8 @@ def test_s01_member_clock_skew_does_not_split_construction(monkeypatch):
             env.session.close(timeout=1.0)
 
 
-def test_s01_coordinator_pause_before_commit_aborts_for_everyone():
-    """Review repro B: both members join quickly; the coordinator is paused
+def test_coordinator_pause_before_commit_aborts_for_everyone():
+    """Both members join quickly; the coordinator is paused
     550 ms before its atomic commit (attempt timeout 200 ms).  Members locally
     abort at timeout+grace; when the coordinator resumes its compare-and-set
     cannot win, so constructors are all zero."""
@@ -123,7 +121,7 @@ def test_s01_coordinator_pause_before_commit_aborts_for_everyone():
             env.session.close(timeout=1.0)
 
 
-def test_s01_healthy_attempt_commits_all_members_even_when_member_would_give_up_early():
+def test_healthy_attempt_commits_all_members_even_when_member_would_give_up_early():
     """If the commit wins atomically before a member's local give-up, the
     member must honour the commit (read its own request id) and construct;
     compare-and-set makes the outcome all-or-none rather than split."""
@@ -143,21 +141,21 @@ def test_s01_healthy_attempt_commits_all_members_even_when_member_would_give_up_
 
 
 # ---------------------------------------------------------------------------
-# S02 — NCCL unique ID read/validate BEFORE the member joins
+# NCCL unique ID read/validate BEFORE the member joins
 # ---------------------------------------------------------------------------
-def _s02_cluster(timeout=0.3):
+def _nccl_id_cluster(timeout=0.3):
     return make_cluster(2, timeout=timeout)
 
 
-def _s02_member_get(ranks, replacement):
+def _replace_member_get(ranks, replacement):
     member_store = ranks[1].session.store
     orig = member_store.get
     member_store.get = replacement(orig)
     return member_store
 
 
-def test_s02_member_id_read_error_aborts_attempt_before_constructors():
-    ranks, store = _s02_cluster(0.35)
+def test_member_id_read_error_aborts_attempt_before_constructors():
+    ranks, store = _nccl_id_cluster(0.35)
 
     def make_bad_get(orig):
         def bad_get(key):
@@ -167,7 +165,7 @@ def test_s02_member_id_read_error_aborts_attempt_before_constructors():
 
         return bad_get
 
-    _s02_member_get(ranks, make_bad_get)
+    _replace_member_get(ranks, make_bad_get)
     results = _run_capture(
         [
             lambda: ranks[0].session.create_default_group(),
@@ -185,8 +183,8 @@ def test_s02_member_id_read_error_aborts_attempt_before_constructors():
             env.session.close(timeout=1.0)
 
 
-def test_s02_malformed_id_aborts_before_any_member_joins_constructs():
-    ranks, store = _s02_cluster(0.35)
+def test_malformed_id_aborts_before_any_member_joins_constructs():
+    ranks, store = _nccl_id_cluster(0.35)
     orig_set = store.set
 
     def bad_set(key, value):
@@ -212,8 +210,8 @@ def test_s02_malformed_id_aborts_before_any_member_joins_constructs():
             env.session.close(timeout=1.0)
 
 
-def test_s02_missing_id_due_to_coordinator_preparation_failure_aborts_all():
-    ranks, store = _s02_cluster(0.3)
+def test_missing_id_due_to_coordinator_preparation_failure_aborts_all():
+    ranks, store = _nccl_id_cluster(0.3)
 
     def boom():
         raise RuntimeError("simulated get_unique_id failure")
@@ -236,8 +234,8 @@ def test_s02_missing_id_due_to_coordinator_preparation_failure_aborts_all():
             env.session.close(timeout=1.0)
 
 
-def test_s02_delayed_id_within_budget_succeeds_distributed_preparation():
-    ranks, store = _s02_cluster(0.5)
+def test_delayed_id_within_budget_succeeds_distributed_preparation():
+    ranks, store = _nccl_id_cluster(0.5)
     orig_set = store.set
 
     def delayed_set(key, value):
@@ -265,8 +263,8 @@ def test_s02_delayed_id_within_budget_succeeds_distributed_preparation():
             env.session.close(timeout=1.0)
 
 
-def test_s02_delayed_id_beyond_budget_aborts_before_constructors():
-    ranks, store = _s02_cluster(0.2)
+def test_delayed_id_beyond_budget_aborts_before_constructors():
+    ranks, store = _nccl_id_cluster(0.2)
     orig_set = store.set
 
     def too_slow_set(key, value):
@@ -292,19 +290,18 @@ def test_s02_delayed_id_beyond_budget_aborts_before_constructors():
 
 
 # ---------------------------------------------------------------------------
-# S03 — short but representable deadlines must not be treated as "absent"
+# short but representable deadlines must not be treated as "absent"
 # ---------------------------------------------------------------------------
 # NOTE: a full multi-thread/real-TCPStore handshake with a 15-20 ms budget is
-# not a reliable CI assertion: OS scheduling, GIL switches and Q02's mandatory
-# arrive/join exchanges can exceed the budget before the protocol finishes
-# (R4 review explicitly accepts this scheduling overhead).  S03's actual
-# defect was the unconditional 20 ms `_check` floor, which made *every*
+# not a reliable CI assertion: OS scheduling, GIL switches and the mandatory
+# arrive/join exchanges can exceed the budget before the protocol finishes.
+# An unconditional 20 ms `_check` floor made *every*
 # existence query at <=20 ms remaining return "absent" even when the key was
 # already present.  The deterministic pre-existing-key probe below covers that
 # boundary without requiring a whole handshake in 1-20 ms.
 
 
-def test_s03_store_check_with_tiny_remaining_budget_does_not_skip_existing_key():
+def test_store_check_with_tiny_remaining_budget_does_not_skip_existing_key():
     store = FakeStore({"present": b"yes"})
     t0 = time.monotonic()
     assert store_check(store, ["present"], timeout=0.0005) is True
@@ -312,7 +309,7 @@ def test_s03_store_check_with_tiny_remaining_budget_does_not_skip_existing_key()
     assert time.monotonic() - t0 < 0.2
 
 
-def test_s03_small_remaining_budget_never_fabricates_absence_for_attempt_keys():
+def test_small_remaining_budget_never_fabricates_absence_for_attempt_keys():
     """A token/meta/decision that already exists must be observable even when
     the caller's timeout is only a few milliseconds (in-memory deterministic
     boundary) — not skipped by an artificial floor."""
@@ -355,7 +352,7 @@ def test_s03_small_remaining_budget_never_fabricates_absence_for_attempt_keys():
 
 
 # ---------------------------------------------------------------------------
-# S05 — close must wait for rollback and keep it retryable
+# close must wait for rollback and keep it retryable
 # ---------------------------------------------------------------------------
 class _StubPG:
     def __init__(self, *, block_event=None, fail_times=0):
@@ -381,7 +378,7 @@ class _StubPG:
         self.state = "closed"
 
 
-def _make_s05_session():
+def _make_rollback_session():
     port = find_free_port()
     session = CollectiveSession(
         master_ip="127.0.0.1",
@@ -408,8 +405,8 @@ def _install_controlled_build(session):
     return stub, build_entered, build_release
 
 
-def test_s05_close_waits_for_blocked_rollback_before_reporting_success():
-    session, port = _make_s05_session()
+def test_close_waits_for_blocked_rollback_before_reporting_success():
+    session, port = _make_rollback_session()
     stub, build_entered, build_release = _install_controlled_build(session)
     build_out = {}
     close_out = {}
@@ -471,8 +468,8 @@ def test_s05_close_waits_for_blocked_rollback_before_reporting_success():
     s2.close(timeout=2.0)
 
 
-def test_s05_rollback_timeout_is_retained_and_second_close_finishes():
-    session, port = _make_s05_session()
+def test_rollback_timeout_is_retained_and_second_close_finishes():
+    session, port = _make_rollback_session()
     stub, build_entered, build_release = _install_controlled_build(session)
     build_out = {}
     close_out = {}
@@ -525,8 +522,8 @@ def test_s05_rollback_timeout_is_retained_and_second_close_finishes():
     s2.close(timeout=2.0)
 
 
-def test_s05_rollback_exception_keeps_object_retryable_until_cleanup():
-    session, port = _make_s05_session()
+def test_rollback_exception_keeps_object_retryable_until_cleanup():
+    session, port = _make_rollback_session()
     stub = _StubPG(fail_times=1)
     build_entered = threading.Event()
     build_release = threading.Event()
@@ -594,10 +591,10 @@ def test_s05_rollback_exception_keeps_object_retryable_until_cleanup():
 
 
 # ---------------------------------------------------------------------------
-# S03 (real TCPStore + libuv Gloo) — 15 ms and 20 ms subgroup attempts
+# Recovery after a lost commit verification response
 # ---------------------------------------------------------------------------
-def test_s01_transient_commit_verification_read_failure_recovers_all_enter():
-    """R-1: commit applied, commit response lost, and the first verification
+def test_transient_commit_verification_read_failure_recovers_all_enter():
+    """Commit applied, commit response lost, and the first verification
     read fails transiently.  Retrying the read inside the bounded grace must
     recover the commit so the coordinator enters with the members."""
     ranks, store = make_cluster(2, timeout=0.3)
@@ -638,8 +635,8 @@ def test_s01_transient_commit_verification_read_failure_recovers_all_enter():
             env.session.close(timeout=1.0)
 
 
-def test_s01_transient_giveup_abort_failure_retry_wins_and_all_abort():
-    """R-2: member give-up abort fails once before applying, then retries
+def test_transient_giveup_abort_failure_retry_wins_and_all_abort():
+    """Member give-up abort fails once before applying, then retries
     inside the resolution grace and wins before a delayed commit; everyone
     aborts (no constructor, no control failure)."""
     ranks, store = make_cluster(2, timeout=0.2)
@@ -684,9 +681,9 @@ def test_s01_transient_giveup_abort_failure_retry_wins_and_all_abort():
 
 
 # ---------------------------------------------------------------------------
-# S01 lost-response hardening (auditor scenarios 2/3/4)
+# Lost responses during group admission
 # ---------------------------------------------------------------------------
-def test_s01_lost_commit_response_after_apply_all_members_enter():
+def test_lost_commit_response_after_apply_all_members_enter():
     ranks, store = make_cluster(2, timeout=0.3)
     coord_store = ranks[0].session.store
     orig = coord_store.compare_set
@@ -723,7 +720,7 @@ def test_s01_lost_commit_response_after_apply_all_members_enter():
             env.session.close(timeout=1.0)
 
 
-def test_s01_lost_join_set_response_after_apply_all_members_enter():
+def test_lost_join_set_response_after_apply_all_members_enter():
     ranks, store = make_cluster(2, timeout=0.3)
     member_store = ranks[1].session.store
     orig_set = member_store.set
@@ -754,8 +751,8 @@ def test_s01_lost_join_set_response_after_apply_all_members_enter():
             env.session.close(timeout=1.0)
 
 
-def test_s01_lost_giveup_abort_rpc_with_delayed_commit_all_members_enter():
-    """Auditor scenario 4: member's give-up abort RPC is lost BEFORE apply while
+def test_lost_giveup_abort_rpc_with_delayed_commit_all_members_enter():
+    """The member's give-up abort RPC is lost BEFORE apply while
     the coordinator's commit is delayed past the member give-up deadline.  The
     member must verify the decision through its extra grace and honour the
     commit (all enter), not fail the session and leave the others constructing."""
@@ -797,7 +794,7 @@ def test_s01_lost_giveup_abort_rpc_with_delayed_commit_all_members_enter():
             env.session.close(timeout=1.0)
 
 
-def test_s01_lost_giveup_abort_response_after_apply_all_abort_without_control_failure():
+def test_lost_giveup_abort_response_after_apply_all_abort_without_control_failure():
     ranks, store = make_cluster(2, timeout=0.2)
     coord_store = ranks[0].session.store
     orig_commit = coord_store.compare_set

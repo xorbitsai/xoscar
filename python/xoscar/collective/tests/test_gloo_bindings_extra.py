@@ -1,14 +1,11 @@
 # Copyright 2026 XProbe Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""Regression tests for the low-level Gloo binding fixes.
+"""Low-level Gloo collective bindings and scratch buffer reuse.
 
-Covers T01 (scatter per-slice count / guard protection), T02 (reduce non-root
-scratch), T08 (Workspace, reduce_scatter default/inplace), T16 (dtype dispatch
-across all ops) and T17a/b/c (allgatherv counts, enum names, bitwise ops).
-
-The GIL-release tests live in ``test_gloo_gil.py``.
-"""
+Cover dtype dispatch, reduction and scatter buffer boundaries, allgatherv
+counts, bitwise operations, enum names and TCPStore byte access.
+The GIL-release tests live in test_gloo_gil.py."""
 
 import multiprocessing as mp
 import sys
@@ -41,7 +38,7 @@ IS_LINUX = sys.platform == "linux"
 
 
 # ---------------------------------------------------------------------------
-# T17b: enum names and module-level symbols
+# enum names and module-level symbols
 # ---------------------------------------------------------------------------
 
 
@@ -90,7 +87,7 @@ def test_allreduce_algorithm_enum_and_module_symbols():
 
 
 # ---------------------------------------------------------------------------
-# T16: dtype dispatch for every op
+# dtype dispatch for every op
 # ---------------------------------------------------------------------------
 
 
@@ -357,7 +354,7 @@ def test_invalid_context_and_rank_metadata():
 
 
 # ---------------------------------------------------------------------------
-# T17a: allgatherv with per-rank counts
+# allgatherv with per-rank counts
 # ---------------------------------------------------------------------------
 
 
@@ -467,7 +464,7 @@ def test_allgatherv_validation_errors():
 
 
 # ---------------------------------------------------------------------------
-# T17c: bitwise reductions for integral dtypes
+# bitwise reductions for integral dtypes
 # ---------------------------------------------------------------------------
 
 
@@ -600,7 +597,7 @@ def test_bitwise_and_unused_errors_are_clear():
 
 
 # ---------------------------------------------------------------------------
-# T02: reduce non-root output untouched + RAII scratch + exception path
+# reduce non-root output untouched + RAII scratch + exception path
 # ---------------------------------------------------------------------------
 
 
@@ -738,7 +735,7 @@ def test_reduce_workspace_lease_released_on_timeout(unused_tcp_port):
 
 
 # ---------------------------------------------------------------------------
-# T08: Workspace reuse / stats / retention / exceptions
+# Workspace reuse / stats / retention / exceptions
 # ---------------------------------------------------------------------------
 
 
@@ -962,7 +959,7 @@ def test_workspace_retention_limits(unused_tcp_port):
 
 
 # ---------------------------------------------------------------------------
-# T08: reduce_scatter default workspace path + explicit inplace path
+# reduce_scatter default workspace path + explicit inplace path
 # ---------------------------------------------------------------------------
 
 
@@ -1180,7 +1177,7 @@ def test_reduce_scatter_is_linux_only():
 
 
 # ---------------------------------------------------------------------------
-# T01: ProcessGroupGloo.scatter per-slice element count + guard protection
+# ProcessGroupGloo.scatter per-slice element count + guard protection
 # ---------------------------------------------------------------------------
 
 
@@ -1394,7 +1391,7 @@ def test_scatter_binding_validation_errors():
 
 
 # ---------------------------------------------------------------------------
-# T03 / T17e: TCPStore raw bytes helpers and GIL release for blocking calls
+# TCPStore raw bytes helpers and GIL release for blocking calls
 # ---------------------------------------------------------------------------
 
 

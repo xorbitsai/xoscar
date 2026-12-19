@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standalone tests for :mod:`xoscar.collective.execution` (T11).
+"""Standalone tests for :mod:`xoscar.collective.execution`.
 
 These tests only need the Python standard library plus pytest: the serial
 executor is pure Python and does not touch Gloo, CUDA or the C++ extension.

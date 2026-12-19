@@ -18,9 +18,9 @@ import time
 
 import pytest
 
+from .test_group_concurrency import _run_capture
 from .test_nccl_mock import make_cluster
-from .test_review_r2_fixes import _run_capture
-from .test_review_r4_fixes import _wire_cluster, _WireStoreServer
+from .test_session_coordination import _wire_cluster, _WireStoreServer
 
 
 def _start(ranks):

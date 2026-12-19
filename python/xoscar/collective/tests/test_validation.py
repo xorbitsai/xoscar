@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""T04: shared validation layer and Gloo ProcessGroup boundary tests.
+"""Shared validation layer and Gloo ProcessGroup boundary tests.
 
 These tests are pure Python: no Gloo store/context is created and no native
 collective is issued.  A fake ``xp`` module records native calls so we can
@@ -1301,7 +1301,7 @@ def test_reduce_scatter_nccl_requires_equal_counts():
         send, recv, [2, 2, 2], rank=1, world_size=3, backend="nccl", device_id=0
     )
     assert counts == (2, 2, 2) and sb.ptr == send.data.ptr and rb.ptr == recv.data.ptr
-    # unequal counts rejected before any native call (T13)
+    # unequal counts rejected before any native call
     for bad_counts in ([1, 2, 3], [2, 3, 5], [0, 2, 4]):
         _raises(
             ValueError,
@@ -1896,7 +1896,7 @@ def test_spy_scatter_per_slice_size_and_pointers(spy_xp):
     ctx, sendptrs, recvptr, size, datatype, root, tag = args
     assert sendptrs == [s.ctypes.data for s in slices]
     assert recvptr == recv.ctypes.data
-    # T01: per-slice element count, NOT sum(slice sizes).
+    # per-slice element count, NOT sum(slice sizes).
     assert size == 4 and size == recv.size and size != sum(s.size for s in slices)
     assert root == 0 and tag == 5
     assert datatype == TypeMappingGloo[np.dtype(np.int32).type]
@@ -2008,7 +2008,7 @@ def test_spy_other_ops_pass_through(spy_xp):
     # reduce_scatter: full send size and per-rank counts list.  Gloo
     # reduce_scatter is Linux-only: on other platforms the Python boundary
     # must raise a clear NotImplementedError before touching the binding
-    # (F11); zero-length calls remain a documented local no-op.
+    # ; zero-length calls remain a documented local no-op.
     import sys
 
     spy_xp.calls.clear()
@@ -2258,7 +2258,7 @@ def test_spy_allgatherv_binding_compatibility(monkeypatch):
 
 
 class _FakePG:
-    """Sync-only fake process group (models a PG without the T11 executor)."""
+    """Sync-only fake process group (models a PG without the ordered executor)."""
 
     def __init__(self):
         self.calls = []
@@ -2270,7 +2270,7 @@ class _FakePG:
         return fn
 
     def __getattr__(self, name):
-        # No T11 executor on the fake, so RankActor must fall back to a direct
+        # No ordered executor on the fake, so RankActor must fall back to a direct
         # synchronous PG call (this is what the baseline-style unit tests use).
         if name.startswith("__") or name in ("submit", "run_async"):
             raise AttributeError(name)
@@ -2417,7 +2417,7 @@ async def test_rankactor_nccl_cross_cutting_args_without_cupy_gpu():
 
 
 # ---------------------------------------------------------------------------
-# Public API signature and forwarding (T07)
+# Public API signature and forwarding
 # ---------------------------------------------------------------------------
 
 

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Process-group / session lifecycle tests (T15) with real Gloo actors.
+"""Process-group / session lifecycle tests with real Gloo actors.
 
 Runs on Windows (Gloo libuv + C++ TCPStore) and WSL/Linux (Gloo TCP): every
 session owns a real C++ TCPStore, so these tests exercise the real store,
@@ -223,7 +223,7 @@ def _assert_all_raise(results, exc_type, match=None):
 
 
 # ---------------------------------------------------------------------------
-# T15 — groups, destroy subgroup, default still works, full destroy, re-init
+# groups, destroy subgroup, default still works, full destroy, re-init
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_lifecycle_groups_destroy_reinit_same_and_new_port():
@@ -267,7 +267,7 @@ async def test_lifecycle_groups_destroy_reinit_same_and_new_port():
             *[w.allreduce_group(sub_name) for w in workers[:2]]
         ) == [3, 3]
 
-        # non-prefix subgroup [1, 2]: group rank 0 is global rank 1 (T05)
+        # non-prefix subgroup [1, 2]: group rank 0 is global rank 1
         names12 = await asyncio.gather(*[w.new_group([1, 2]) for w in workers])
         name12 = names12[1]
         assert names12[0] is None and names12[2] == name12 and name12 != sub_name
@@ -404,7 +404,7 @@ async def test_lifecycle_groups_destroy_reinit_same_and_new_port():
 
 
 # ---------------------------------------------------------------------------
-# T15 — env restore semantics
+# env restore semantics
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_lifecycle_env_preset_restored_and_only_if_unchanged():
@@ -477,7 +477,7 @@ async def test_lifecycle_env_absent_is_removed_after_full_destroy():
 
 
 # ---------------------------------------------------------------------------
-# T15 — init failure rollback & retry
+# init failure rollback & retry
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_lifecycle_init_failure_missing_member_then_retry_same_port():
@@ -498,7 +498,9 @@ async def test_lifecycle_init_failure_missing_member_then_retry_same_port():
         )
         elapsed = time.monotonic() - start
         _assert_all_raise(failed, Exception)
-        assert elapsed < 30.0, f"missing-member init failure took {elapsed:.1f}s"
+        assert (
+            elapsed < 30.0
+        ), f"missing-member init failure took {format(elapsed, '.1f')}s"
 
         # rollout: failed __post_create__ must not leave an actor or env behind
         for w in workers[:2]:
@@ -566,7 +568,9 @@ async def test_lifecycle_occupied_port_server_failure_then_retry():
             )
             elapsed = time.monotonic() - start
             _assert_all_raise(failed, Exception)
-            assert elapsed < 20.0, f"occupied-port init failure took {elapsed:.1f}s"
+            assert (
+                elapsed < 20.0
+            ), f"occupied-port init failure took {format(elapsed, '.1f')}s"
             # rank 0 (server) must report the TCPStore/host-store start failure
             text = str(failed[0]) + " " + str(getattr(failed[0], "__cause__", ""))
             assert (
@@ -616,7 +620,7 @@ async def test_lifecycle_subgroup_missing_member_times_out_bounded_and_default_s
         assert isinstance(results[0], BaseException), results
         assert (
             elapsed < 45.0
-        ), f"missing-member subgroup timed out only after {elapsed:.1f}s"
+        ), f"missing-member subgroup timed out only after {format(elapsed, '.1f')}s"
         assert await workers[0].group_names() == ["default"]
 
         # default group still works after the failed subgroup attempt
@@ -637,7 +641,7 @@ async def test_lifecycle_subgroup_missing_member_times_out_bounded_and_default_s
 
 
 # ---------------------------------------------------------------------------
-# T15 — actor destroy/recreate, pool-level lifecycle
+# actor destroy/recreate, pool-level lifecycle
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_lifecycle_rank_actor_destroy_and_recreate():
@@ -676,7 +680,7 @@ async def test_lifecycle_rank_actor_destroy_and_recreate():
 
 
 # ---------------------------------------------------------------------------
-# T15 — repeated cycles, thread/handle/port accounting
+# repeated cycles, thread/handle/port accounting
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_lifecycle_repeated_cycles_resource_accounting():
@@ -749,7 +753,7 @@ async def test_lifecycle_repeated_cycles_resource_accounting():
 
 
 # ---------------------------------------------------------------------------
-# Cross-cutting argument policy (T17e) through the public API
+# Cross-cutting argument policy through the public API
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_group_api_argument_policy_and_unknown_groups():

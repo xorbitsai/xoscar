@@ -1,33 +1,11 @@
 # Copyright 2026 XProbe Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""Regression tests for the C++ code-review fixes F06, F10 and F13.
+"""Native Gloo byte-count limits and Python store callbacks.
 
-F06 -- Linux ``reduce_scatter`` used to check ``size <= INT_MAX`` and that
-``size * sizeof(T)`` fit in ``size_t`` only.  The pinned Gloo
-``ReduceScatterHalvingDoubling`` constructor stores ``count_ * sizeof(T)`` in
-an ``int`` member, so e.g. 2**29 float32 elements (2 GiB) passed both old
-checks while the byte count overflowed ``int``.  The native wrapper now
-rejects this after the dtype is known (and before any workspace lease or
-buffer access), and two pure arithmetic helpers are exposed to Python so the
-boundary can be checked for all supported dtypes **without** passing huge or
-fake buffers to native collectives.  A secondary Linux-only test passes a
-small real buffer together with an over-limit ``size``; validation is purely
-metadata before any pointer is dereferenced, so no memory access can happen.
-
-F10 -- ``CustomStore`` callbacks can enter Python while the caller released
-the GIL (``connectFullMesh(..., release_gil=True)``, directly or through a
-``PrefixStore``).  Every callback entry point reacquires the GIL and the
-destructor decrefs its Python object under the GIL.  These tests run in
-isolated processes so a GIL violation crashes only the child (the parent
-asserts exit codes and applies a timeout / cleanup).
-
-F13 -- ``Workspace`` buffer storage is now owned by ``Buffer`` through a
-``std::unique_ptr<unsigned char[]>``.  The allocation-failure proof is a
-standalone C++ program under ``notes/review-fix-cpp/`` that overrides global
-``operator new``; it is not part of pytest because production code must not
-grow test-only allocation hooks.
-"""
+Check the signed byte-count limit of ReduceScatterHalvingDoubling before
+buffer access. Exercise CustomStore callbacks with and without the GIL
+in isolated processes so the parent can report failures and timeouts."""
 
 import gc
 import multiprocessing as mp
@@ -48,7 +26,7 @@ IS_LINUX = sys.platform.startswith("linux")
 
 
 # ---------------------------------------------------------------------------
-# F06: reduce_scatter int byte-count limit (pure arithmetic)
+# reduce_scatter int byte-count limit (pure arithmetic)
 # ---------------------------------------------------------------------------
 
 
@@ -96,7 +74,7 @@ def test_reduce_scatter_limit_by_itemsize():
 
 
 def test_reduce_scatter_two_gib_float32_is_rejected():
-    """The concrete F06 bypass: 2**29 float32 elements = 2 GiB.
+    """The byte-count overflow case: 2**29 float32 elements = 2 GiB.
 
     ``size <= INT_MAX`` and ``size * 4`` fits size_t, so the old checks let
     this through while Gloo's ``int bytes_`` overflowed.  The byte-count limit
@@ -175,7 +153,7 @@ def test_reduce_scatter_native_rejects_over_limit_before_buffer_access(
 
 
 # ---------------------------------------------------------------------------
-# F10: CustomStore callbacks must reacquire the GIL
+# CustomStore callbacks must reacquire the GIL
 # ---------------------------------------------------------------------------
 
 
@@ -315,7 +293,7 @@ def _custom_store_connect(mode, release_gil):
 @pytest.mark.parametrize("release_gil", [False, True], ids=["default", "release"])
 def test_custom_store_connect_fullmesh_is_gil_safe(mode, release_gil):
     """Direct CustomStore and PrefixStore(CustomStore), with the GIL held and
-    released by connectFullMesh.  Before F10 the release_gil=True variants
+    released by connectFullMesh.  Previously the release_gil=True variants
     entered Python callbacks without the GIL; the child process would crash
     and run_ranks would fail on its non-zero exit code."""
     _custom_store_connect(mode, release_gil)
@@ -413,7 +391,7 @@ class _LocalMemoryStore:
 
 def test_custom_store_direct_methods_and_del_keys_keep_gil():
     """The pybind-exposed methods are called while Python already holds the
-    GIL; the reentrant GIL acquisition added for F10 must not deadlock."""
+    GIL; the reentrant GIL acquisition must not deadlock."""
     memory = _LocalMemoryStore()
     memory_ref = weakref.ref(memory)
     store = xp.rendezvous.CustomStore(memory)
@@ -428,7 +406,7 @@ def test_custom_store_direct_methods_and_del_keys_keep_gil():
 
 
 # ---------------------------------------------------------------------------
-# F10: the normal native-store path must still work
+# the normal native-store path must still work
 # ---------------------------------------------------------------------------
 
 
@@ -439,7 +417,7 @@ def _native_connect_worker(rank, port, release_gil):
     options.numWorkers = 2
     options.timeout = timedelta(seconds=20)
     store = xp.rendezvous.TCPStore("127.0.0.1", options)
-    prefix_store = xp.rendezvous.PrefixStore(f"native-review-{release_gil}", store)
+    prefix_store = xp.rendezvous.PrefixStore(f"native-store-{release_gil}", store)
     device = transport_module().CreateDevice(transport_module().attr("127.0.0.1"))
     context = xp.rendezvous.Context(rank, 2)
     context.setTimeout(timedelta(seconds=20))

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""T07 / T01 / T04 real Gloo multi-process tests (Windows libuv and Linux TCP).
+"""Real Gloo multi-process tests (Windows libuv and Linux TCP).
 
 Each test spawns ``world_size`` fresh processes with ``multiprocessing`` (spawn
 context), picks a dynamic TCP port, builds a ``ProcessGroupGloo`` through the
@@ -123,7 +123,7 @@ def _run_workers(target, world_size, timeout=120):
         f"Gloo workers timed out after {timeout}s (alive ranks: "
         f"{[i for i, p in enumerate(processes) if p in alive]}). {details}"
     )
-    assert not errors, f"Gloo worker(s) failed:\n{details}"
+    assert not errors, f"Gloo worker(s) failed\n{details}"
     bad_codes = [
         (i, proc.exitcode) for i, proc in enumerate(processes) if proc.exitcode != 0
     ]
@@ -144,7 +144,7 @@ def _worker_entry(rank, world_size, port, queue, body):
 
 
 # ---------------------------------------------------------------------------
-# T07: allreduce RING / BCUBE / UNSPECIFIED across all dtypes and tags
+# allreduce RING / BCUBE / UNSPECIFIED across all dtypes and tags
 # ---------------------------------------------------------------------------
 
 
@@ -243,7 +243,7 @@ def test_gloo_allreduce_ring_bcube_unspecified(world_size):
 
 
 # ---------------------------------------------------------------------------
-# T07: subgroup allreduce (group-local ranks) with RING / BCUBE
+# subgroup allreduce (group-local ranks) with RING / BCUBE
 # ---------------------------------------------------------------------------
 
 
@@ -303,7 +303,7 @@ def test_gloo_allreduce_subgroup_ring_bcubc():
 
 
 # ---------------------------------------------------------------------------
-# T01/T04: scatter boundary with guarded views through ProcessGroupGloo
+# scatter boundary with guarded views through ProcessGroupGloo
 # ---------------------------------------------------------------------------
 
 
@@ -311,7 +311,7 @@ def _scatter_bounds_body(rank, world_size, port):
     pg = _make_pg(rank, world_size, port)
 
     # Root 0: each rank's backing array has 4 elements; only views of the first
-    # 2 elements are passed.  Guards at indices 2..3 must stay -1 (T01).
+    # 2 elements are passed.  Guards at indices 2..3 must stay -1.
     recv_storage = np.full(4, -1, dtype=np.int32)
     recv_view = recv_storage[:2]
     if rank == 0:
@@ -358,7 +358,7 @@ def test_gloo_scatter_per_slice_bounds():
 
 
 # ---------------------------------------------------------------------------
-# T04/T08: reduce_scatter unequal counts (Linux only) and in-place helper
+# reduce_scatter unequal counts (Linux only) and in-place helper
 # ---------------------------------------------------------------------------
 
 
@@ -399,7 +399,7 @@ def test_gloo_reduce_scatter_unequal_and_inplace():
 
 
 # ---------------------------------------------------------------------------
-# T04: invalid inputs fail locally before native calls, without hanging peers
+# invalid inputs fail locally before native calls, without hanging peers
 # ---------------------------------------------------------------------------
 
 
@@ -489,7 +489,7 @@ def test_gloo_invalid_inputs_do_not_reach_native_or_hang():
 
 
 # ---------------------------------------------------------------------------
-# T07: public async API end-to-end through RankActor (default RING / BCUBE)
+# public async API end-to-end through RankActor (default RING / BCUBE)
 # ---------------------------------------------------------------------------
 
 
@@ -527,7 +527,7 @@ class _AllreduceAlgorithmActor(Actor):
 @pytest.mark.skipif(
     not is_linux(),
     reason="actor-pool public API test follows baseline @require_unix (test_core); "
-    "Windows actor path is tests-bench T19",
+    "Windows actor coverage is in test_actor_collective_async.py",
 )
 async def test_public_allreduce_algorithm_through_rank_actors():
     port = _free_port()

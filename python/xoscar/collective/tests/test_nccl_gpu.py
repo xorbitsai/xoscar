@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Real NCCL GPU tests (T05/T06/T09/T10/T12/T13/T14/T15).
+"""Real NCCL GPU tests.
 
 All tests are marked ``cuda``.  They skip with an explicit reason when CuPy,
 CUDA, or the CuPy NCCL binding is unavailable (e.g. native Windows, CPU CI).
@@ -25,7 +25,7 @@ collective's data path, stream/event ordering and lifecycle on real NCCL
 communicators, but cannot measure multi-GPU bandwidth or topology behaviour.
 True multi-GPU validation is still pending hardware.
 
-Evidence notes (F12/F15):
+Evidence notes:
 
 * ``stream_suite`` uses ``cp.empty`` for fully-overwritten outputs and a
   deliberately delayed sentinel fill on a separate clobber stream that the
@@ -130,7 +130,7 @@ def _free_port():
 #: Wall-clock budget for one GPU test's actor-pool work.  CI additionally runs
 #: pytest under ``--timeout=...`` and a step ``timeout-minutes``; this in-test
 #: watchdog is process-level, so a blocked NCCL init inside a pool subprocess
-#: cannot keep the pytest job stuck (F15).  Override for slow hardware.
+#: cannot keep the pytest job stuck.  Override for slow hardware.
 _GPU_TEST_TIMEOUT_S = float(os.environ.get("XOSCAR_NCCL_GPU_TEST_TIMEOUT", "240"))
 _GPU_STARTUP_TIMEOUT_S = float(os.environ.get("XOSCAR_NCCL_GPU_STARTUP_TIMEOUT", "90"))
 
@@ -179,7 +179,7 @@ def _kill_pool_processes(pool):
 
 
 class _GpuPoolWatchdog:
-    """Process-level watchdog for one GPU test actor pool (F15).
+    """Process-level watchdog for one GPU test actor pool.
 
     ``pytest-timeout`` interrupts the pytest process; it does not by itself
     reap actor-pool children that are blocked in native NCCL code.  This
@@ -230,7 +230,7 @@ class _GpuPoolWatchdog:
 
 @contextlib.asynccontextmanager
 async def _gpu_pool(n, port, *, single_gpu_emulation, timeout_s=None):
-    """Create an actor pool with bounded startup and a process watchdog (F15)."""
+    """Create an actor pool with bounded startup and a process watchdog."""
     timeout_s = _GPU_TEST_TIMEOUT_S if timeout_s is None else float(timeout_s)
     try:
         pool, addrs = await asyncio.wait_for(
@@ -239,7 +239,7 @@ async def _gpu_pool(n, port, *, single_gpu_emulation, timeout_s=None):
         )
     except asyncio.TimeoutError:
         raise AssertionError(
-            f"NCCL GPU actor-pool startup exceeded {_GPU_STARTUP_TIMEOUT_S:.0f}s "
+            f"NCCL GPU actor-pool startup exceeded {format(_GPU_STARTUP_TIMEOUT_S, '.0f')}s "
             "(XOSCAR_NCCL_GPU_STARTUP_TIMEOUT)"
         ) from None
     watchdog = _GpuPoolWatchdog(pool, timeout_s)
@@ -250,7 +250,7 @@ async def _gpu_pool(n, port, *, single_gpu_emulation, timeout_s=None):
     except BaseException as exc:
         if watchdog.timed_out:
             raise AssertionError(
-                f"NCCL GPU test exceeded its {timeout_s:.0f}s process watchdog "
+                f"NCCL GPU test exceeded its {format(timeout_s, '.0f')}s process watchdog "
                 "(XOSCAR_NCCL_GPU_TEST_TIMEOUT); killed actor-pool processes "
                 f"{watchdog.killed_pids}. A hung NCCL init/collective fails the "
                 "test instead of leaving the pytest job stuck."
@@ -264,7 +264,7 @@ async def _gpu_pool(n, port, *, single_gpu_emulation, timeout_s=None):
 
 
 def _make_alloc_tracker(cp):
-    """Minimal thread-local tracker for the no-temp assertions (F15).
+    """Minimal thread-local tracker for the no-temp assertions.
 
     Uses the public ``cupy.cuda.MemoryHook`` API (CuPy 14.3) so that a
     temporary allocated from the pool and freed before the call returns is
@@ -294,7 +294,7 @@ def _make_alloc_tracker(cp):
         return tracker
 
     class _Hook(hook_base):  # type: ignore[misc, valid-type]
-        name = f"xoscar-gpu-test-alloc-{id(tracker):x}"
+        name = f"xoscar-gpu-test-alloc-{format(id(tracker), 'x')}"
 
         def malloc_postprocess(self, **kw):
             if kw.get("mem_ptr") == 0:
@@ -412,7 +412,7 @@ class NcclGpuWorker(Actor):
         alloc_hook_skips = []
 
         async def no_temp(label, action):
-            """Assert one collective allocates no CuPy pool memory (F15).
+            """Assert one collective allocates no CuPy pool memory.
 
             Keeps the before/after ``pool.used_bytes()`` snapshot and adds a
             ``MemoryHook`` allocation count/bytes/peak so a transient
@@ -554,7 +554,7 @@ class NcclGpuWorker(Actor):
         expected = total[2 * r : 2 * r + 2]
         assert np.array_equal(cp.asnumpy(recv), expected), r
 
-        # T13: unequal counts are rejected before any enqueue
+        # unequal counts are rejected before any enqueue
         try:
             await reduce_scatter(send, cp.zeros((2,), dtype=int32), [2] * (P - 1) + [3])
             raise AssertionError("reduce_scatter accepted unequal counts on NCCL")
@@ -608,7 +608,7 @@ class NcclGpuWorker(Actor):
         }
 
     async def stream_suite(self):
-        """T12: non-blocking streams + CUDA event dependency chain (F12).
+        """Non-blocking streams + CUDA event dependency chain.
 
         The race fixed here: outputs used to be zeroed with an asynchronous
         ``cp.zeros`` on the current stream *after* the producer event was
@@ -652,7 +652,7 @@ class NcclGpuWorker(Actor):
         ev_out = cp.cuda.Event()
         ev_cons = cp.cuda.Event()
         # Fully overwritten output: cp.empty queues no asynchronous init on a
-        # stream the communication stream does not wait on (F12).
+        # stream the communication stream does not wait on.
         recv = cp.empty((16,), dtype=cp.float32)
 
         # Producer work on its own stream; communication waits on the event.
@@ -805,7 +805,7 @@ async def _setup_gpu_pool(n, port, *, single_gpu_emulation=False):
         }
         if single_gpu_emulation:
             # Explicit opt-in only when rank -> distinct GPU mapping is not
-            # possible (fewer visible GPUs than ranks; F09).
+            # possible (fewer visible GPUs than ranks).
             env["NCCL_MULTI_RANK_GPU_ENABLE"] = "1"
             if "CUDA_VISIBLE_DEVICES" not in os.environ:
                 env["CUDA_VISIBLE_DEVICES"] = "0"
@@ -857,7 +857,7 @@ async def test_nccl_gpu_2rank_default_eight_ops_stream_and_reinit():
             "stream-ok",
             "stream-ok",
         ]
-        # T15 on real NCCL: full destroy, re-init on the same port, reuse works
+        # Real NCCL: full destroy, re-init on the same port, reuse works
         assert await asyncio.gather(*[w.teardown() for w in workers]) == [True, True]
         assert await asyncio.gather(*[w.init(port, timeout=240) for w in workers]) == [
             "ok",
