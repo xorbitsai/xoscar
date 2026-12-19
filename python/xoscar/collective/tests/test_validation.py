@@ -163,7 +163,28 @@ def test_numpy_metadata_matches_general_validator(dtype, monkeypatch):
     assert not resolve_buffer(data, **kwargs).writable
     data.flags.writeable = True
     monkeypatch.setattr(collective_utils, "_describe_numpy", None)
-    assert fast == resolve_buffer(data, writable=True, **kwargs)
+    slow = resolve_buffer(data, writable=True, **kwargs)
+    # Compare metadata explicitly instead of dataclass equality: the dataclass
+    # contains the ndarray, and tuple equality on arrays raises "truth value
+    # is ambiguous" on some Python builds (e.g. 3.14 free-threaded).
+    assert (
+        fast.ptr,
+        fast.size,
+        fast.dtype,
+        fast.nbytes,
+        fast.shape,
+        fast.is_device,
+        fast.writable,
+    ) == (
+        slow.ptr,
+        slow.size,
+        slow.dtype,
+        slow.nbytes,
+        slow.shape,
+        slow.is_device,
+        slow.writable,
+    )
+    assert fast.array is slow.array is data
 
 
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)

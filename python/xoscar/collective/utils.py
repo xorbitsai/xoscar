@@ -55,7 +55,7 @@ from .common import AllReduceAlgorithm, CollectiveReduceOp
 
 try:
     from ._buffer import describe as _describe_numpy
-except ImportError:  # Source checkout with an older extension build.
+except Exception:  # optional fast path missing/unusable; use Python fallback
     _describe_numpy = None
 
 cupy = lazy_import("cupy")
