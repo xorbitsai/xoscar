@@ -54,8 +54,9 @@ Event loops
 ``asyncio.get_running_loop()`` to create the returned future.  Each work item
 remembers the loop it was submitted from, so an executor may be shared by
 several loops (in different threads) and keeps working when one of those
-loops is closed before the item completes.  Completion is delivered with
-``loop.call_soon_threadsafe``; if the loop is already closed the result is
+loops is closed before the item completes. Linux selector loops share one
+nonblocking eventfd per loop to deliver results. Other loops use
+``loop.call_soon_threadsafe``. If the loop is already closed the result is
 simply dropped instead of raising from the worker thread.  The future is
 created directly on the originating loop rather than through
 ``asyncio.wrap_future`` (which binds a future to one loop and relies on a
@@ -92,13 +93,16 @@ from a single event loop.  All state transitions happen under one
 from __future__ import annotations
 
 import asyncio
-import functools
+import contextvars
 import logging
 import math
+import os
 import threading
 import time
+import weakref
 from collections import deque
 from enum import Enum
+from queue import SimpleQueue
 from typing import Any, Callable, Deque, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -115,11 +119,68 @@ class WorkState(str, Enum):
     CANCELLED = "cancelled"
 
 
+class _CompletionPort:
+    """One selector reader per Linux event loop, shared by its workers.
+
+    The selector owns the reader. The thread-local cache and work items
+    hold only weak references, so loop.close() also releases the descriptor.
+    """
+
+    _local = threading.local()
+
+    def __init__(self, loop):
+        self.ready = deque()
+        self.fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+        close = weakref.finalize(self, os.close, self.fd)
+        try:
+            # Don't retain the submitting actor's context for the loop lifetime.
+            contextvars.Context().run(loop.add_reader, self.fd, self._read)
+        except BaseException:
+            close()
+            raise
+
+    @classmethod
+    def for_loop(cls, loop):
+        if not hasattr(os, "eventfd") or type(loop) is not asyncio.SelectorEventLoop:
+            return None
+        ports = getattr(cls._local, "ports", None)
+        if ports is None:
+            ports = cls._local.ports = weakref.WeakKeyDictionary()
+        try:
+            return ports[loop]
+        except KeyError:
+            pass
+        try:
+            ref = weakref.ref(cls(loop))
+        except (OSError, NotImplementedError):
+            ref = None
+        ports[loop] = ref
+        return ref
+
+    def _read(self):
+        try:
+            os.eventfd_read(self.fd)
+        except BlockingIOError:
+            return
+        self.drain()
+
+    def drain(self):
+        # Only the owning loop consumes items. Limit each turn to its
+        # initial backlog so continuous submissions can't starve other actors.
+        for _ in range(len(self.ready)):
+            item = self.ready.popleft()
+            try:
+                item.executor._deliver(item)
+            except Exception:
+                logger.exception("Failed to deliver a collective result")
+
+
 class _WorkItem:
     """One submitted callable plus the future that observes its outcome."""
 
     __slots__ = (
-        "seq",
+        "executor",
+        "port",
         "fn",
         "args",
         "kwargs",
@@ -128,14 +189,21 @@ class _WorkItem:
         "state",
         "cancel_requested",
         "cancel_accounted",
-        "started_at",
-        "finished_at",
         "result",
         "exception",
     )
 
-    def __init__(self, seq: int, fn: Callable[..., Any], args, kwargs, future, loop):
-        self.seq = seq
+    def __init__(
+        self,
+        executor: SerialExecutor,
+        fn: Callable[..., Any],
+        args,
+        kwargs,
+        future,
+        loop,
+    ):
+        self.executor = executor
+        self.port = _CompletionPort.for_loop(loop)
         self.fn: Optional[Callable[..., Any]] = fn
         self.args = args
         self.kwargs = kwargs
@@ -146,10 +214,12 @@ class _WorkItem:
         self.cancel_requested = False
         # True once the cancellation was counted in the stats exactly once.
         self.cancel_accounted = False
-        self.started_at: Optional[float] = None
-        self.finished_at: Optional[float] = None
         self.result: Any = None
         self.exception: Optional[BaseException] = None
+
+    def on_done(self, future: asyncio.Future) -> None:
+        if future.cancelled():
+            self.executor._on_cancel(self)
 
 
 class SerialExecutor:
@@ -176,12 +246,15 @@ class SerialExecutor:
         self._daemon = daemon
         self._cond = threading.Condition(threading.Lock())
         self._queue: Deque[_WorkItem] = deque()
+        # The single consumer needs only one wakeup per idle period. Keep
+        # cancellable work in the deque, never in the wakeup channel.
+        self._wake: SimpleQueue = SimpleQueue()
+        self._sleeping = True
         self._worker: Optional[threading.Thread] = None
         # True while no worker thread is running (including "never started").
         self._worker_exited = True
         self._closed = False
         self._current: Optional[_WorkItem] = None
-        self._next_seq = 0
         self._pending = 0
         self._submitted = 0
         self._completed = 0
@@ -323,17 +396,14 @@ class SerialExecutor:
             )
         loop = asyncio.get_running_loop()
         future = loop.create_future()
-        item = _WorkItem(0, fn, args, kwargs, future, loop)
-        # Register before the item can be picked up by the worker so a
-        # cancellation is always observed by the callback.
-        future.add_done_callback(functools.partial(self._on_future_done, item))
-
+        item = _WorkItem(self, fn, args, kwargs, future, loop)
         with self._cond:
             if self._closed:
                 raise RuntimeError(
                     f"SerialExecutor({self._name!r}) is closed; cannot submit new work"
                 )
-            if self._worker is None or not self._worker.is_alive():
+            # The worker clears _worker under this same lock on exit.
+            if self._worker is None:
                 worker = threading.Thread(
                     target=self._worker_main,
                     name=self._thread_name,
@@ -342,12 +412,12 @@ class SerialExecutor:
                 worker.start()
                 self._worker = worker
                 self._worker_exited = False
-            item.seq = self._next_seq
-            self._next_seq += 1
+            # Register before the worker can pick up the item.
+            future.add_done_callback(item.on_done)
             self._queue.append(item)
             self._pending += 1
             self._submitted += 1
-            self._cond.notify_all()
+            self._wake_worker_locked()
         return future
 
     async def run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -360,15 +430,27 @@ class SerialExecutor:
     # ------------------------------------------------------------------
     # Worker
     # ------------------------------------------------------------------
+    def _wake_worker_locked(self) -> None:
+        if self._sleeping:
+            self._sleeping = False
+            self._wake.put(None)
+
     def _worker_main(self) -> None:
         try:
+            wait = True
             while True:
+                if wait:
+                    self._wake.get()
                 with self._cond:
-                    while not self._queue and not self._closed:
-                        self._cond.wait()
                     if not self._queue:
-                        # Closed and fully drained.
-                        return
+                        if self._closed:
+                            return
+                        # Publish the intent to sleep before unlocking. A
+                        # concurrent submit/close leaves a token even if it
+                        # wins the race with get(). Recheck after cancellation.
+                        self._sleeping = wait = True
+                        continue
+                    wait = False
                     item = self._queue.popleft()
                     if item.state is not WorkState.QUEUED:
                         # Cancelled items are normally unlinked by the future
@@ -381,7 +463,6 @@ class SerialExecutor:
                         self._cancel_queued_locked(item)
                         continue
                     item.state = WorkState.RUNNING
-                    item.started_at = time.perf_counter()
                     self._current = item
                     fn = item.fn
                     assert fn is not None
@@ -406,6 +487,7 @@ class SerialExecutor:
                 current = self._current
                 self._current = None
                 self._worker_exited = True
+                self._sleeping = True
                 # Break the executor -> Thread -> bound-method -> executor
                 # reference cycle as soon as the worker exits, so the OS
                 # thread handle is released deterministically (not only when
@@ -441,7 +523,6 @@ class SerialExecutor:
     ) -> None:
         """Record the outcome of a running item and update the counters."""
         with self._cond:
-            item.finished_at = time.perf_counter()
             cancelled = item.cancel_requested or (
                 item.future is not None and item.future.cancelled()
             )
@@ -471,7 +552,7 @@ class SerialExecutor:
             item.fn = None
             item.args = ()
             item.kwargs = None
-            self._cond.notify_all()
+            # Drain waiters need worker exit, signalled by _worker_main.
 
     def _cancel_queued_locked(self, item: _WorkItem) -> None:
         """Mark a still-queued item cancelled.  Lock must be held."""
@@ -487,12 +568,9 @@ class SerialExecutor:
         item.kwargs = None
         item.future = None
         item.loop = None
-        self._cond.notify_all()
 
-    def _on_future_done(self, item: _WorkItem, future: "asyncio.Future[Any]") -> None:
+    def _on_cancel(self, item: _WorkItem) -> None:
         """Done-callback of the caller's future; reacts to cancellation."""
-        if not future.cancelled():
-            return
         with self._cond:
             if item.state is WorkState.QUEUED:
                 try:
@@ -522,8 +600,16 @@ class SerialExecutor:
         if loop is None or future is None or loop.is_closed():
             self._drop_item_refs(item)
             return
+        port = item.port() if item.port is not None else None
         try:
-            loop.call_soon_threadsafe(self._deliver, item)
+            if port is None or not hasattr(os, "eventfd_write"):
+                loop.call_soon_threadsafe(self._deliver, item)
+            else:
+                port.ready.append(item)
+                try:
+                    os.eventfd_write(port.fd, 1)
+                except OSError:
+                    loop.call_soon_threadsafe(port.drain)
         except RuntimeError:
             # The loop was closed between the check and the call.
             self._drop_item_refs(item)
@@ -540,6 +626,10 @@ class SerialExecutor:
         future = item.future
         try:
             if future is not None and not future.done():
+                # We are on the owning loop. Cancellation can no longer race
+                # with set_result/set_exception here, so skip scheduling a
+                # no-op callback for every successful or failed collective.
+                future.remove_done_callback(item.on_done)
                 if item.state is WorkState.CANCELLED:
                     future.cancel()
                 elif item.exception is not None:
@@ -591,10 +681,10 @@ class SerialExecutor:
 
         with self._cond:
             self._closed = True
-            self._cond.notify_all()
             worker = self._worker
             if worker is None:
                 return True
+            self._wake_worker_locked()
 
         if threading.current_thread() is worker:
             logger.warning(

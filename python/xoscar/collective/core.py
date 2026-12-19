@@ -192,11 +192,16 @@ def _purge_stale_actor_ref_cache_locked(pid: int) -> None:
 def _cache_lookup_rank_actor_ref(loop, context, address, generation):
     pid = os.getpid()
     with _actor_ref_cache_lock:
-        _purge_stale_actor_ref_cache_locked(pid)
-        for key, entry in _actor_ref_cache.items():
+        # Avoid a separate stale-entry scan on the common single-loop path.
+        if len(_actor_ref_cache) > 1:
+            _purge_stale_actor_ref_cache_locked(pid)
+        for key in reversed(_actor_ref_cache):
+            entry = _actor_ref_cache[key]
+            if entry.pid != pid or entry.loop.is_closed():
+                _actor_ref_cache.pop(key)
+                return None
             if (
-                entry.pid == pid
-                and entry.loop is loop
+                entry.loop is loop
                 and entry.context is context
                 and entry.address == address
                 and entry.generation is generation
@@ -876,19 +881,20 @@ class RankActor(Actor):
     ) -> Any:
         """Run one Gloo collective on the group's ordered executor (T11).
 
-        ``pg.submit(lambda: ...)`` returns an asyncio.Future resolved on this
+        ``pg.submit(method, ...)`` returns an asyncio.Future resolved on this
         loop once the blocking native call returns on the dedicated worker
-        thread, so the actor event loop stays responsive.  The closure together
+        thread, so the actor event loop stays responsive.  The bound method together
         with its arguments is kept alive by the work item until the native call
         actually completes, even if the awaiting caller is cancelled (FIFO is
         preserved and later items still run strictly after it).  Lightweight
         fake PGs used by unit tests have no executor: fall back to a direct
         synchronous call.
         """
+        method = getattr(pg, method_name)
         submit = getattr(pg, "submit", None)
         if callable(submit):
-            return await submit(lambda: getattr(pg, method_name)(*args, **kwargs))
-        return getattr(pg, method_name)(*args, **kwargs)
+            return await submit(method, *args, **kwargs)
+        return method(*args, **kwargs)
 
     def _pg_for(self, op: str, pg_name: str) -> ProcessGroup:
         name = normalize_group_name(pg_name, op=op)
@@ -1122,7 +1128,9 @@ async def init_process_group(
         address (str, optional): Actor address; defaults to
             ``COLLECTIVE_RANK_ADDRESS``.
         pg_options (ProcessGroup.Options, optional): master_ip/master_port/timeout
-            overrides for the rendezvous host store.
+            overrides for the rendezvous host store. For Gloo, set
+            ``gloo_workspace_max_retain_bytes`` to tune scratch retention
+            per rank for this group (default 64 MiB, 0 disables reuse).
         timeout (float, optional): Timeout in seconds for store waits / teardown.
             Precedence: this argument > ``pg_options.timeout`` >
             ``COLLECTIVE_TIMEOUT`` env > 300 s.
@@ -1222,8 +1230,10 @@ async def new_group(
         ranks (list[int]): Global ranks of group members.  Ranks are sorted and
             the group-local rank is the index in that sorted list.  ``None``
             means all ranks.  The full member set returns ``"default"``.
-        pg_options (ProcessGroupOptions, optional): process group options,
-            e.g. ``timeout`` for the subgroup's NCCL unique-ID wait.
+        pg_options (ProcessGroup.Options, optional): process group options,
+            e.g. ``timeout`` for the subgroup's NCCL unique-ID wait or
+            ``gloo_workspace_max_retain_bytes`` for this subgroup's scratch
+            storage. Existing groups retain their original settings.
 
     Returns:
         The group handle for members, or ``None`` for non-members.

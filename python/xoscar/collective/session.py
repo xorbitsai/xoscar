@@ -136,7 +136,7 @@ def _positive_timeout(value: Any, *, name: str, op: str) -> float:
     if seconds < MIN_TIMEOUT_SECONDS:
         raise ValueError(
             f"{op}: argument '{name}' = {value!r} is below the supported timeout "
-            f"granularity of {MIN_TIMEOUT_SECONDS * 1000:.0f} ms (TCPStore timeouts "
+            f"granularity of {format(MIN_TIMEOUT_SECONDS * 1000, '.0f')} ms (TCPStore timeouts "
             f"are millisecond based)"
         )
     return float(seconds)
@@ -310,7 +310,7 @@ def store_wait(store: Any, keys: Sequence[str], timeout: float) -> None:
         text = str(e)
         if isinstance(e, TimeoutError) or "timed out" in text.lower():
             raise StoreTimeoutError(
-                f"timed out after {float(timeout):.3f}s waiting for collective "
+                f"timed out after {format(float(timeout), '.3f')}s waiting for collective "
                 f"store key(s) {keys}: {type(e).__name__}: {e}"
             ) from e
         raise RuntimeError(
@@ -618,10 +618,11 @@ class CollectiveSession:
                         timeout=timeout_s,
                     )
                 except Exception as e:
+                    endpoint = "{}:{}".format(self._master_ip, self._master_port)
                     raise RuntimeError(
                         f"failed to create the collective host TCPStore at "
-                        f"{self._master_ip}:{self._master_port} (rank {rank}, "
-                        f"world_size {world_size}, timeout {timeout_s:.3f}s): "
+                        f"{endpoint} (rank {rank}, "
+                        f"world_size {world_size}, timeout {format(timeout_s, '.3f')}s): "
                         f"{type(e).__name__}: {e}"
                     ) from e
             self._store = store
@@ -778,7 +779,7 @@ class CollectiveSession:
     def _attempt_token_cache_key(
         self, backend: str, global_ranks: Sequence[int]
     ) -> str:
-        return f"{backend}:{member_fingerprint(global_ranks)}"
+        return "{}:{}".format(backend, member_fingerprint(global_ranks))
 
     @staticmethod
     def _attempt_grace(timeout: float) -> float:
@@ -1475,14 +1476,14 @@ class CollectiveSession:
                 _sleep_until(coord_deadline)
             if missing_arrivals:
                 return _coordinator_abort(
-                    f"{op}: timed out after {timeout:.3f}s waiting for member(s) "
+                    f"{op}: timed out after {format(timeout, '.3f')}s waiting for member(s) "
                     f"{missing_arrivals} to confirm participation in group "
                     f"attempt (global_ranks={ranks}); the attempt is aborted "
                     f"for all members and no member entered native init"
                 )
             if time.monotonic() >= coord_deadline:
                 return _coordinator_abort(
-                    f"{op}: timed out after {timeout:.3f}s before preparing "
+                    f"{op}: timed out after {format(timeout, '.3f')}s before preparing "
                     f"the attempt after all members confirmed participation; "
                     f"the attempt is aborted for all members"
                 )
@@ -1500,7 +1501,7 @@ class CollectiveSession:
                     raise
             if time.monotonic() >= coord_deadline:
                 return _coordinator_abort(
-                    f"{op}: timed out after {timeout:.3f}s during coordinator "
+                    f"{op}: timed out after {format(timeout, '.3f')}s during coordinator "
                     f"preparation; the attempt is aborted for all members"
                 )
             try:
@@ -1595,7 +1596,7 @@ class CollectiveSession:
                 )
 
             reason = (
-                f"{op}: timed out after {timeout:.3f}s waiting for member(s) "
+                f"{op}: timed out after {format(timeout, '.3f')}s waiting for member(s) "
                 f"{missing} to join group attempt (global_ranks={ranks}); the "
                 f"attempt is aborted for all members and no member entered "
                 f"native init"
@@ -1626,7 +1627,7 @@ class CollectiveSession:
                 now = time.monotonic()
                 if now >= local_deadline:
                     raise StoreTimeoutError(
-                        f"{op}: timed out after {timeout:.3f}s waiting for a live "
+                        f"{op}: timed out after {format(timeout, '.3f')}s waiting for a live "
                         f"group attempt token under store key {current_key!r} "
                         f"(last observed token: {last!r})"
                     )
@@ -1721,7 +1722,7 @@ class CollectiveSession:
                     now = time.monotonic()
                     if now >= member_deadline:
                         raise StoreTimeoutError(
-                            f"{op}: timed out after {timeout:.3f}s waiting for "
+                            f"{op}: timed out after {format(timeout, '.3f')}s waiting for "
                             f"metadata of attempt {token!r}"
                         )
                     _sleep_until(member_deadline)
@@ -1745,7 +1746,7 @@ class CollectiveSession:
                 now = time.monotonic()
                 if now >= local_deadline:
                     raise StoreTimeoutError(
-                        f"{op}: timed out after {timeout:.3f}s; latest group "
+                        f"{op}: timed out after {format(timeout, '.3f')}s; latest group "
                         f"attempt token {token!r} is already decided "
                         f"({state_record.get('decision')!r}) and no newer "
                         f"attempt was published"
@@ -1756,7 +1757,7 @@ class CollectiveSession:
             now = time.monotonic()
             if now >= member_deadline:
                 raise StoreTimeoutError(
-                    f"{op}: timed out after {timeout:.3f}s before joining group "
+                    f"{op}: timed out after {format(timeout, '.3f')}s before joining group "
                     f"attempt {token!r} (local deadline expired)"
                 )
 
@@ -1806,7 +1807,7 @@ class CollectiveSession:
             if time.monotonic() >= member_deadline:
                 reason = (
                     f"{op}: member rank {group_rank} timed out after "
-                    f"{timeout:.3f}s before local preparation of attempt "
+                    f"{format(timeout, '.3f')}s before local preparation of attempt "
                     f"{token!r}; atomically aborting the attempt so no subset "
                     f"enters native init"
                 )
@@ -1866,7 +1867,7 @@ class CollectiveSession:
             if time.monotonic() >= member_deadline:
                 reason = (
                     f"{op}: member rank {group_rank} timed out after "
-                    f"{timeout:.3f}s during local preparation of attempt "
+                    f"{format(timeout, '.3f')}s during local preparation of attempt "
                     f"{token!r}; atomically aborting the attempt"
                 )
                 try:
@@ -2001,7 +2002,7 @@ class CollectiveSession:
                     reason = (
                         f"{op}: member rank {group_rank} did not observe a "
                         f"terminal decision for attempt {token!r} within local "
-                        f"timeout {timeout:.3f}s + grace {grace:.3f}s (joined "
+                        f"timeout {format(timeout, '.3f')}s + grace {format(grace, '.3f')}s (joined "
                         f"as request {req_id}); atomically aborting the attempt "
                         f"so no subset enters native init"
                     )
@@ -2212,7 +2213,7 @@ class CollectiveSession:
         """Return a live registered process group or raise a clear error."""
         with self._lock:
             pg = self._groups.get(name)
-            known = sorted(self._groups)
+            known = sorted(self._groups) if pg is None else None
             closed = self._closed
             failure = self._control_failure
         if failure is not None:
@@ -2419,7 +2420,7 @@ class CollectiveSession:
                     remaining = wait_deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(
-                            f"{op}: timed out after {self._timeout:.3f}s waiting for "
+                            f"{op}: timed out after {format(self._timeout, '.3f')}s waiting for "
                             f"another caller's in-progress creation of group {name!r}"
                         )
                     self._cond.wait(min(remaining, 0.05))
@@ -2605,7 +2606,7 @@ class CollectiveSession:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
-                        f"session.close: timed out after {effective_timeout:.3f}s "
+                        f"session.close: timed out after {format(effective_timeout, '.3f')}s "
                         f"waiting for another close() to finish; retry later"
                     )
                 self._close_cond.wait(remaining)
@@ -2659,12 +2660,12 @@ class CollectiveSession:
                 err = list(rollback_errors.values())[-1] if rollback_errors else None
                 if err is not None:
                     raise TimeoutError(
-                        f"session.close: timed out after {effective_timeout:.3f}s; "
+                        f"session.close: timed out after {format(effective_timeout, '.3f')}s; "
                         f"rollback of group(s) {pending_names} is still pending: "
                         f"{err}"
                     ) from err
                 raise TimeoutError(
-                    f"session close: timed out after {effective_timeout:.3f}s "
+                    f"session close: timed out after {format(effective_timeout, '.3f')}s "
                     f"waiting for in-progress group creation(s) {pending_names} to "
                     f"finish and roll back; retry later"
                 )
@@ -2727,7 +2728,7 @@ class CollectiveSession:
             if not errors:
                 errors.append(
                     TimeoutError(
-                        f"session close timed out after {effective_timeout:.3f}s; "
+                        f"session close timed out after {format(effective_timeout, '.3f')}s; "
                         f"groups still draining: {remaining_groups}; building: "
                         f"{building_left}; rolling back: {rollback_left}"
                     )

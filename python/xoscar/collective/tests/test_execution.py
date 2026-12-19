@@ -23,6 +23,7 @@ extension of a particular worktree has not been built yet.
 import asyncio
 import gc
 import importlib.util
+import os
 import threading
 import time
 import uuid
@@ -111,6 +112,78 @@ async def test_initial_state_and_worker_is_lazy(executor_factory):
     assert ex.current_state is None
     # WorkState exposes the four documented per-item states.
     assert {s.value for s in WorkState} == {"queued", "running", "done", "cancelled"}
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_worker_exit_before_delivery(executor_factory):
+    ex = _new_executor(executor_factory)
+    future = ex.submit(lambda: 42)
+    # Drain synchronously without letting the loop deliver the result yet.
+    assert ex.close(timeout=5.0)
+    assert not future.done()
+    assert future.cancel()
+    await asyncio.sleep(0)
+    assert future.cancelled()
+    stats = ex.stats()
+    assert stats["late_cancelled"] == 1
+    assert stats["completed"] == 1
+    assert stats["cancelled"] == stats["pending"] == 0
+
+
+@pytest.mark.asyncio
+async def test_idle_worker_reused_and_user_callbacks_preserved(executor_factory):
+    ex = _new_executor(executor_factory)
+    seen = []
+    for i in range(100):
+        future = ex.submit(int, i)
+        future.add_done_callback(lambda f: seen.append(f.result()))
+        assert await asyncio.wait_for(future, timeout=5.0) == i
+    assert seen == list(range(100))
+    assert ex.stats()["completed"] == len(seen)
+    assert ex.close(timeout=5.0)
+
+
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="Linux eventfd")
+@pytest.mark.parametrize("failure", [None, "open", "write"])
+def test_selector_completion_and_fallback(executor_factory, monkeypatch, failure):
+    # A fresh loop isolates the reader and ensures we exercise registration.
+    loop = asyncio.SelectorEventLoop()
+    executors = [executor_factory(), executor_factory()]
+    original = os.eventfd
+    descriptors = []
+
+    def create(*args):
+        if failure == "open":
+            raise OSError("file descriptor limit")
+        fd = original(*args)
+        descriptors.append(fd)
+        return fd
+
+    def fail_write(*args):
+        raise OSError("cannot signal")
+
+    monkeypatch.setattr(os, "eventfd", create)
+    if failure == "write":
+        monkeypatch.setattr(os, "eventfd_write", fail_write)
+
+    async def exercise():
+        pending = [executors[i % 2].submit(int, i) for i in range(100)]
+        assert await asyncio.gather(*pending) == list(range(100))
+        with pytest.raises(ValueError):
+            await executors[0].run(int, "bad")
+        assert await executors[1].run(int, "42") == 42
+
+    try:
+        loop.run_until_complete(asyncio.wait_for(exercise(), timeout=10))
+        assert len(descriptors) == (0 if failure == "open" else 1)
+    finally:
+        for ex in executors:
+            ex.close(timeout=5)
+        loop.close()
+    gc.collect()
+    for fd in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(fd)
 
 
 @pytest.mark.asyncio

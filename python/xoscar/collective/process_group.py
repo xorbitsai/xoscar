@@ -183,9 +183,18 @@ def _connect_full_mesh(context: Any, store: Any, dev: Any) -> None:
 
 class ProcessGroup(ABC):
     class Options:
+        """Per-group settings.
+
+        ``gloo_workspace_max_retain_bytes`` bounds idle scratch storage per
+        rank for reduce and non-inplace reduce_scatter. None uses the native
+        default (64 MiB), zero disables retention. Larger operations still
+        run but release oversized buffers on completion.
+        """
+
         master_ip: Optional[str] = None
         master_port: Optional[int] = None
         timeout: Optional[float] = None
+        gloo_workspace_max_retain_bytes: Optional[int] = None
 
     def __init__(
         self,
@@ -397,21 +406,6 @@ class ProcessGroup(ABC):
         """Whether close() is being called on this group's executor worker."""
         return False
 
-    def _accepted_callable(self, fn: Any) -> Any:
-        """Wrap a callable so public ops invoked from the group worker are
-        treated as already-accepted work while the group is draining."""
-        if not getattr(self, "_worker_local", None):
-            return fn
-
-        def _accepted(*args: Any, **kwargs: Any) -> Any:
-            self._worker_local.accepted = True
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                self._worker_local.accepted = False
-
-        return _accepted
-
     @abstractmethod
     def allreduce(self, *args, **kwargs):
         """All reduce function"""
@@ -494,6 +488,18 @@ class ProcessGroupGloo(ProcessGroup):
         self._executor: Optional[SerialExecutor] = None
         self._executor_lock = threading.Lock()
         # T08: scratch-space pool for reduce / reduce_scatter, created lazily.
+        limit = getattr(pg_options, "gloo_workspace_max_retain_bytes", None)
+        if limit is not None:
+            if not _is_int(limit):
+                raise TypeError("gloo_workspace_max_retain_bytes must be an integer")
+            limit = int(limit)
+            if not 0 <= limit <= sys.maxsize:
+                raise ValueError(
+                    f"gloo_workspace_max_retain_bytes must be in [0, {sys.maxsize}]"
+                )
+            if not _XP_HAS_WORKSPACE:
+                raise NotImplementedError("Gloo binding lacks Workspace support")
+        self._workspace_limit = limit
         self._workspace: Any = None
         self._workspace_lock = threading.Lock()
         prefix_store = None
@@ -596,9 +602,8 @@ class ProcessGroupGloo(ProcessGroup):
 
     # -- T11: ordered off-loop executor ------------------------------------
     def _new_executor(self) -> SerialExecutor:
-        return SerialExecutor(
-            name=(f"gloo-{self._group_name or 'default'}-" f"{id(self) & 0xFFFF:04x}")
-        )
+        suffix = format(id(self) & 0xFFFF, "04x")
+        return SerialExecutor(name=f"gloo-{self._group_name or 'default'}-{suffix}")
 
     def _get_executor(self) -> SerialExecutor:
         with self._executor_lock:
@@ -658,10 +663,37 @@ class ProcessGroupGloo(ProcessGroup):
             if executor is None:
                 executor = self._new_executor()
                 self._executor = executor
-            return executor.submit(self._accepted_callable(fn), *args, **kwargs)
+            if not callable(fn):
+                raise TypeError(f"submit expected a callable, got {type(fn).__name__}")
+            return executor.submit(self._run_accepted, fn, *args, **kwargs)
+
+    def _run_accepted(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """Let already accepted work finish while the group is draining."""
+        self._worker_local.accepted = True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._worker_local.accepted = False
 
     async def run_async(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """Coroutine form of :meth:`submit` (``await run_async(pg.op, ...)``)."""
+        """Await one ordered submission on the Gloo worker.
+
+        For many small transfers, submit a synchronous function once to
+        amortize the thread handoff. All ranks must agree on the sequence
+        and arguments before submission. For example, given matching
+        input/output buffers on each rank::
+
+            def transfer(pairs):
+                for source, destination in pairs:
+                    pg.broadcast(source, destination, root=0)
+
+            await pg.run_async(transfer, tuple(pairs))
+
+        Each call is validated as it runs. An exception stops the sequence
+        without rolling back earlier operations. Once started, cancelling
+        the await does not stop the worker. Keep buffers untouched until
+        the work has finished.
+        """
         return await self.submit(fn, *args, **kwargs)
 
     # -- T08: lazily-owned Gloo workspace ----------------------------------
@@ -688,7 +720,12 @@ class ProcessGroupGloo(ProcessGroup):
             workspace = getattr(self, "_workspace", None)
             if workspace is None:
                 self._check_open("workspace")
-                workspace = xp.Workspace()
+                limit = getattr(self, "_workspace_limit", None)
+                workspace = (
+                    xp.Workspace()
+                    if limit is None
+                    else xp.Workspace(max_retain_bytes=limit)
+                )
                 self._workspace = workspace
             return workspace
 
@@ -1423,7 +1460,7 @@ class ProcessGroupNCCL(ProcessGroup):
                 remaining = local_deadline - time.monotonic()
                 if remaining <= 0:
                     raise StoreTimeoutError(
-                        f"{op}: timed out after {timeout_s:.3f}s waiting for the "
+                        f"{op}: timed out after {format(timeout_s, '.3f')}s waiting for the "
                         f"NCCL unique ID under store key {id_key!r} before "
                         f"joining attempt {token!r}; attempt aborted for all "
                         f"members"

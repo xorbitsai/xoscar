@@ -44,11 +44,17 @@ class WorkspaceWorker(Actor):
         self._world = world
         self._port = port
 
-    async def init(self, timeout=20.0):
+    async def init(self, timeout=20.0, limit=None):
         os.environ[RENDEZVOUS_MASTER_IP_ENV_KEY] = "127.0.0.1"
         os.environ[RENDEZVOUS_MASTER_PORT_ENV_KEY] = str(self._port)
+        options = ProcessGroupGloo.Options()
+        options.gloo_workspace_max_retain_bytes = limit
         await init_process_group(
-            self._rank, self._world, address=self.address, timeout=timeout
+            self._rank,
+            self._world,
+            address=self.address,
+            timeout=timeout,
+            pg_options=options,
         )
         return "ok"
 
@@ -234,6 +240,38 @@ async def _make_workers(ctx, addrs, world, port):
         await ctx.create_actor(WorkspaceWorker, i, world, port, address=addrs[i])
         for i in range(world)
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit,allocs", [(0, 3), (4095, 3), (4096, 1)])
+async def test_workspace_retention_boundary(limit, allocs):
+    port = free_tcp_port()
+    pool, addrs = await _setup_pool(2, port)
+    async with pool:
+        workers = await _make_workers(get_context(), addrs, 2, port)
+        await asyncio.gather(*(w.init(limit=limit) for w in workers))
+        try:
+            root, peer = await asyncio.gather(
+                *(w.reduce_flow(n=1024, warmup=1, repeat=2) for w in workers)
+            )
+            assert root["recv_equals_expected"] and peer["send_unchanged"]
+            stats = peer["stats_after_repeat"]
+            assert stats["retained_bytes"] <= limit
+            assert stats["allocs"] == allocs
+            assert stats["reuses"] == 3 - allocs
+        finally:
+            await asyncio.gather(*(w.teardown() for w in workers))
+
+
+@pytest.mark.parametrize(
+    "limit,error",
+    [(True, TypeError), (1.5, TypeError), (-1, ValueError), (2**64, ValueError)],
+)
+def test_invalid_workspace_limit_before_connect(limit, error):
+    options = ProcessGroupGloo.Options()
+    options.gloo_workspace_max_retain_bytes = limit
+    with pytest.raises(error, match="gloo_workspace_max_retain_bytes"):
+        ProcessGroupGloo("127.0.0.1", 0, 2, pg_options=options)
 
 
 @pytest.mark.asyncio

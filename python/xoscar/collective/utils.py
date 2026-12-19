@@ -53,6 +53,11 @@ import numpy as np
 from ..utils import lazy_import
 from .common import AllReduceAlgorithm, CollectiveReduceOp
 
+try:
+    from ._buffer import describe as _describe_numpy
+except ImportError:  # Source checkout with an older extension build.
+    _describe_numpy = None
+
 cupy = lazy_import("cupy")
 
 # ---------------------------------------------------------------------------
@@ -83,6 +88,7 @@ _INTEGER_DTYPE_TYPES = (
     np.uint64,
 )
 SUPPORTED_DTYPES = tuple(np.dtype(t) for t in _SUPPORTED_DTYPE_TYPES)
+_NUMPY_DTYPES = {dt.type: dt for dt in SUPPORTED_DTYPES}
 _SUPPORTED_DTYPE_NAMES = ", ".join(t.__name__ for t in _SUPPORTED_DTYPE_TYPES)
 
 # Q07: C-integer aliases are platform-dependent scalar classes (on Windows
@@ -148,6 +154,7 @@ _GLOO_REDUCE_OPS = frozenset(_OPERATIONAL_REDUCE_OPS)
 _INT32_MAX = 2**31 - 1
 _INT64_MAX = 2**63 - 1
 _TAG_MAX = 2**32 - 1
+_ALGORITHM_NAMES = ", ".join(f"{m.name}={int(m)}" for m in AllReduceAlgorithm)
 
 # ---------------------------------------------------------------------------
 # BufferInfo / low-level validation
@@ -193,6 +200,13 @@ def _check_context(
     device_id: Optional[int] = None,
 ) -> Tuple[int, int]:
     _check_backend(backend, op)
+    if (
+        device_id is None
+        and type(world_size) is int
+        and type(rank) is int
+        and 0 <= rank < world_size
+    ):
+        return rank, world_size
     if isinstance(world_size, bool) or not isinstance(world_size, numbers.Integral):
         raise ValueError(
             f"{op}: invalid group world_size {world_size!r}; expected an integer >= 1"
@@ -727,6 +741,13 @@ def resolve_buffer(
             f"{op}: argument '{name}' must not be None; expected {expected}"
         )
 
+    # Subclasses may override shape, flags or ctypes. Keep their normal
+    # Python semantics and never cache mutable metadata across submissions.
+    if backend == GLOO and type(data) is np.ndarray and _describe_numpy is not None:
+        result = _describe_numpy(data, writable, _NUMPY_DTYPES, BufferInfo)
+        if result is not None:
+            return result
+
     is_device = False
     host_flags_aligned: Optional[bool] = None
     is_numpy = isinstance(data, np.ndarray)
@@ -740,13 +761,13 @@ def resolve_buffer(
             )
         arr = data
         dtype = arr.dtype
-        shape = tuple(int(d) for d in arr.shape)
+        shape = arr.shape
         size = int(arr.size)
-        contiguous = bool(arr.flags.c_contiguous)
-        strides = tuple(int(s) for s in arr.strides)
-        writable_flag = bool(arr.flags.writeable)
+        flags = arr.flags
+        contiguous = flags.c_contiguous
+        writable_flag = flags.writeable
         ptr = int(arr.ctypes.data)
-        host_flags_aligned = bool(arr.flags.aligned)
+        host_flags_aligned = bool(flags.aligned)
     elif _is_device_array(data):
         is_device = True
         if backend == GLOO:
@@ -784,10 +805,9 @@ def resolve_buffer(
                 f"got {type(data).__name__}: {_short_repr(data)}"
             ) from None
         dtype = arr.dtype
-        shape = tuple(int(d) for d in arr.shape)
+        shape = arr.shape
         size = int(arr.size)
         contiguous = True
-        strides = tuple(int(s) for s in arr.strides)
         writable_flag = bool(arr.flags.writeable)
         ptr = int(arr.ctypes.data)
         host_flags_aligned = bool(arr.flags.aligned)
@@ -818,6 +838,8 @@ def resolve_buffer(
         )
 
     if not contiguous:
+        if not is_device:
+            strides = arr.strides
         raise ValueError(
             f"{op}: argument '{name}' must be C-contiguous; got a non-contiguous "
             f"layout with shape={shape}, strides={strides} "
@@ -967,7 +989,7 @@ def validate_algorithm(
     algorithm and ignores the value) and rejects BCUBE.
     """
     _check_backend(backend, op)
-    allowed = ", ".join(f"{m.name}={int(m)}" for m in AllReduceAlgorithm)
+    allowed = _ALGORITHM_NAMES
     if isinstance(algorithm, AllReduceAlgorithm):
         member = algorithm
     elif isinstance(algorithm, bool):
@@ -1000,6 +1022,8 @@ def validate_algorithm(
 
 def validate_root(root: Any, world_size: int, *, op: str) -> int:
     """Validate a group-local root rank and return it as a plain int."""
+    if type(root) is int and type(world_size) is int and 0 <= root < world_size:
+        return root
     if isinstance(world_size, bool) or not isinstance(world_size, numbers.Integral):
         raise ValueError(
             f"{op}: invalid group world_size {world_size!r}; expected an integer >= 1"
@@ -1035,6 +1059,8 @@ def validate_tag(tag: Any, *, op: str, backend: str = GLOO) -> int:
     backend are rejected instead of being silently ignored.
     """
     _check_backend(backend, op)
+    if type(tag) is int and tag == 0:
+        return 0
     if tag is None:
         tag = 0
     if isinstance(tag, bool) or not isinstance(tag, numbers.Integral):
@@ -1252,6 +1278,9 @@ def _normalize_counts(counts: Any, *, world_size: int, op: str) -> Tuple[int, ..
         )
     result: List[int] = []
     for i, value in enumerate(raw):
+        if type(value) is int and 0 <= value <= _INT32_MAX:
+            result.append(value)
+            continue
         if isinstance(value, (bool, np.bool_)):
             raise TypeError(
                 f"{op}: argument 'counts[{i}]' must be an integer >= 0; got "
@@ -1350,7 +1379,7 @@ def validate_reduce(
         writable=False,
         device_id=device_id,
     )
-    reduce_op = validate_reduce_op(op, send_buf.dtype, backend, op="reduce")
+    reduce_op = validate_reduce_op(op, send_buf, backend, op="reduce")
     if rank != root:
         # Non-root output is ignored; recv_data may be None/read-only/short.
         return send_buf, None, reduce_op, root
@@ -1409,7 +1438,7 @@ def validate_allreduce(
         writable=True,
         device_id=device_id,
     )
-    reduce_op = validate_reduce_op(op, send_buf.dtype, backend, op="allreduce")
+    reduce_op = validate_reduce_op(op, send_buf, backend, op="allreduce")
     algorithm = validate_algorithm(algorithm, backend, op="allreduce")
     _check_same_dtype("allreduce", send_buf, recv_buf)
     _check_size(
@@ -1771,7 +1800,7 @@ def validate_reduce_scatter(
         device_id=device_id,
     )
     _check_same_dtype("reduce_scatter", send_buf, recv_buf)
-    reduce_op = validate_reduce_op(op, send_buf.dtype, backend, op="reduce_scatter")
+    reduce_op = validate_reduce_op(op, send_buf, backend, op="reduce_scatter")
     normalized = validate_counts(
         counts,
         world_size=world_size,

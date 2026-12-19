@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 
 from .. import process_group as pg_module
+from .. import utils as collective_utils
 from ..common import (
     AllReduceAlgorithm,
     AllReduceAlgorithmMappingGloo,
@@ -147,6 +148,22 @@ def _raises(exc_type, func, *fragments):
 # ---------------------------------------------------------------------------
 # BufferInfo / resolve_buffer
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+def test_numpy_metadata_matches_general_validator(dtype, monkeypatch):
+    if collective_utils._describe_numpy is None:
+        pytest.skip("optional buffer extension not built")
+    data = np.arange(12, dtype=dtype).reshape(3, 4)
+    kwargs = dict(op="broadcast", name="recv_data", backend="gloo")
+    fast = resolve_buffer(data, writable=True, **kwargs)
+    data.flags.writeable = False
+    with pytest.raises(ValueError, match="writable"):
+        resolve_buffer(data, writable=True, **kwargs)
+    assert not resolve_buffer(data, **kwargs).writable
+    data.flags.writeable = True
+    monkeypatch.setattr(collective_utils, "_describe_numpy", None)
+    assert fast == resolve_buffer(data, writable=True, **kwargs)
 
 
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
