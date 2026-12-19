@@ -38,19 +38,22 @@ public:
 
     bool prefer_ipv6() const noexcept { return prefer_ipv6_; }
 
-    SocketOptions &connect_timeout(std::chrono::seconds value) noexcept {
+    // Milliseconds preserve sub-second caller timeouts (e.g. 50 ms store
+    // timeouts); truncating to whole seconds used to turn 0.05 s into an
+    // immediate "timed out after 0s" error.
+    SocketOptions &connect_timeout(std::chrono::milliseconds value) noexcept {
         connect_timeout_ = value;
 
         return *this;
     }
 
-    std::chrono::seconds connect_timeout() const noexcept {
+    std::chrono::milliseconds connect_timeout() const noexcept {
         return connect_timeout_;
     }
 
 private:
     bool prefer_ipv6_ = true;
-    std::chrono::seconds connect_timeout_{30};
+    std::chrono::milliseconds connect_timeout_{std::chrono::seconds(30)};
 };
 
 class SocketImpl;

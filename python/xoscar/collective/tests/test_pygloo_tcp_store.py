@@ -17,13 +17,13 @@ import platform
 
 import numpy as np
 
-from ...tests.core import require_linux, require_unix
+from ...tests.core import require_linux
 from . import _join_all
 
 system_name = platform.system()
 
 
-def worker_allgather(rank):
+def worker_allgather(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 2)
@@ -35,7 +35,7 @@ def worker_allgather(rank):
         attr = xp.transport.uv.attr("localhost")
         dev = xp.transport.uv.CreateDevice(attr)
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 2
     if rank == 0:
         opt.isServer = True
@@ -64,16 +64,16 @@ def worker_allgather(rank):
     np.testing.assert_array_equal(recvbuf, np.array([sendbuf] * 2))
 
 
-def test_allgather():
-    process1 = mp.Process(target=worker_allgather, args=(0,))
+def test_allgather(unused_tcp_port):
+    process1 = mp.Process(target=worker_allgather, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_allgather, args=(1,))
+    process2 = mp.Process(target=worker_allgather, args=(1, unused_tcp_port))
     process2.start()
 
     _join_all(process1, process2)
 
 
-def worker_allreduce(rank):
+def worker_allreduce(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 2)
@@ -86,7 +86,7 @@ def worker_allreduce(rank):
         dev = xp.transport.uv.CreateDevice(attr)
 
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 2
     if rank == 0:
         opt.isServer = True
@@ -115,16 +115,16 @@ def worker_allreduce(rank):
     np.testing.assert_array_equal(recvbuf, np.array(sendbuf * 2))
 
 
-def test_allreduce():
-    process1 = mp.Process(target=worker_allreduce, args=(0,))
+def test_allreduce(unused_tcp_port):
+    process1 = mp.Process(target=worker_allreduce, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_allreduce, args=(1,))
+    process2 = mp.Process(target=worker_allreduce, args=(1, unused_tcp_port))
     process2.start()
 
     _join_all(process1, process2)
 
 
-def worker_barrier(rank):
+def worker_barrier(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 2)
@@ -137,7 +137,7 @@ def worker_barrier(rank):
         dev = xp.transport.uv.CreateDevice(attr)
 
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 2
     if rank == 0:
         opt.isServer = True
@@ -167,16 +167,16 @@ def worker_barrier(rank):
     np.testing.assert_array_equal(recvbuf, sendbuf * 2)
 
 
-def test_barrier():
-    process1 = mp.Process(target=worker_barrier, args=(0,))
+def test_barrier(unused_tcp_port):
+    process1 = mp.Process(target=worker_barrier, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_barrier, args=(1,))
+    process2 = mp.Process(target=worker_barrier, args=(1, unused_tcp_port))
     process2.start()
 
     _join_all(process1, process2)
 
 
-def worker_broadcast(rank):
+def worker_broadcast(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 2)
@@ -189,7 +189,7 @@ def worker_broadcast(rank):
         dev = xp.transport.uv.CreateDevice(attr)
 
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 2
     if rank == 0:
         opt.isServer = True
@@ -230,16 +230,16 @@ def worker_broadcast(rank):
     # (pid=36432)  [1. 2. 3.]]
 
 
-def test_broadcast():
-    process1 = mp.Process(target=worker_broadcast, args=(0,))
+def test_broadcast(unused_tcp_port):
+    process1 = mp.Process(target=worker_broadcast, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_broadcast, args=(1,))
+    process2 = mp.Process(target=worker_broadcast, args=(1, unused_tcp_port))
     process2.start()
 
     _join_all(process1, process2)
 
 
-def worker_gather(rank):
+def worker_gather(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 3)
@@ -252,7 +252,7 @@ def worker_gather(rank):
         dev = xp.transport.uv.CreateDevice(attr)
 
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 3
     if rank == 0:
         opt.isServer = True
@@ -290,19 +290,18 @@ def worker_gather(rank):
 
 # When testing Gloo on Windows, the number of processes used for testing
 # must be less than or equal to the number of cores of the testing device.
-@require_unix
-def test_gather():
-    process1 = mp.Process(target=worker_gather, args=(0,))
+def test_gather(unused_tcp_port):
+    process1 = mp.Process(target=worker_gather, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_gather, args=(1,))
+    process2 = mp.Process(target=worker_gather, args=(1, unused_tcp_port))
     process2.start()
-    process3 = mp.Process(target=worker_gather, args=(2,))
+    process3 = mp.Process(target=worker_gather, args=(2, unused_tcp_port))
     process3.start()
 
     _join_all(process1, process2, process3)
 
 
-def worker_reduce_scatter(rank):
+def worker_reduce_scatter(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 3)
@@ -315,7 +314,7 @@ def worker_reduce_scatter(rank):
         dev = xp.transport.uv.CreateDevice(attr)
 
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 3
     if rank == 0:
         opt.isServer = True
@@ -361,18 +360,18 @@ def worker_reduce_scatter(rank):
 
 
 @require_linux
-def test_reduce_scatter():
-    process1 = mp.Process(target=worker_reduce_scatter, args=(0,))
+def test_reduce_scatter(unused_tcp_port):
+    process1 = mp.Process(target=worker_reduce_scatter, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_reduce_scatter, args=(1,))
+    process2 = mp.Process(target=worker_reduce_scatter, args=(1, unused_tcp_port))
     process2.start()
-    process3 = mp.Process(target=worker_reduce_scatter, args=(2,))
+    process3 = mp.Process(target=worker_reduce_scatter, args=(2, unused_tcp_port))
     process3.start()
 
     _join_all(process1, process2, process3)
 
 
-def worker_reduce(rank):
+def worker_reduce(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 3)
@@ -385,7 +384,7 @@ def worker_reduce(rank):
         dev = xp.transport.uv.CreateDevice(attr)
 
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 3
     if rank == 0:
         opt.isServer = True
@@ -429,19 +428,18 @@ def worker_reduce(rank):
 
 # When testing Gloo on Windows, the number of processes used for testing
 # must be less than or equal to the number of cores of the testing device.
-@require_unix
-def test_reduce():
-    process1 = mp.Process(target=worker_reduce, args=(0,))
+def test_reduce(unused_tcp_port):
+    process1 = mp.Process(target=worker_reduce, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_reduce, args=(1,))
+    process2 = mp.Process(target=worker_reduce, args=(1, unused_tcp_port))
     process2.start()
-    process3 = mp.Process(target=worker_reduce, args=(2,))
+    process3 = mp.Process(target=worker_reduce, args=(2, unused_tcp_port))
     process3.start()
 
     _join_all(process1, process2, process3)
 
 
-def worker_scatter(rank):
+def worker_scatter(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 2)
@@ -454,7 +452,7 @@ def worker_scatter(rank):
         dev = xp.transport.uv.CreateDevice(attr)
 
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 2
     if rank == 0:
         opt.isServer = True
@@ -495,16 +493,16 @@ def worker_scatter(rank):
     # (pid=18952)  [1. 2. 3.]]
 
 
-def test_scatter():
-    process1 = mp.Process(target=worker_scatter, args=(0,))
+def test_scatter(unused_tcp_port):
+    process1 = mp.Process(target=worker_scatter, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_scatter, args=(1,))
+    process2 = mp.Process(target=worker_scatter, args=(1, unused_tcp_port))
     process2.start()
 
     _join_all(process1, process2)
 
 
-def worker_send_recv(rank):
+def worker_send_recv(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 2)
@@ -517,7 +515,7 @@ def worker_send_recv(rank):
         dev = xp.transport.uv.CreateDevice(attr)
 
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 2
     if rank == 0:
         opt.isServer = True
@@ -561,16 +559,16 @@ def worker_send_recv(rank):
     ## example output
 
 
-def test_send_recv():
-    process1 = mp.Process(target=worker_send_recv, args=(0,))
+def test_send_recv(unused_tcp_port):
+    process1 = mp.Process(target=worker_send_recv, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_send_recv, args=(1,))
+    process2 = mp.Process(target=worker_send_recv, args=(1, unused_tcp_port))
     process2.start()
 
     _join_all(process1, process2)
 
 
-def worker_all_to_all(rank):
+def worker_all_to_all(rank, port):
     from .. import xoscar_pygloo as xp
 
     context = xp.rendezvous.Context(rank, 3)
@@ -582,7 +580,7 @@ def worker_all_to_all(rank):
         attr = xp.transport.uv.attr("localhost")
         dev = xp.transport.uv.CreateDevice(attr)
     opt = xp.rendezvous.TCPStoreOptions()
-    opt.port = 25001
+    opt.port = port
     opt.numWorkers = 3
     if rank == 0:
         opt.isServer = True
@@ -611,13 +609,12 @@ def worker_all_to_all(rank):
 
 # When testing Gloo on Windows, the number of processes used for testing
 # must be less than or equal to the number of cores of the testing device.
-@require_unix
-def test_all_to_all():
-    process1 = mp.Process(target=worker_all_to_all, args=(0,))
+def test_all_to_all(unused_tcp_port):
+    process1 = mp.Process(target=worker_all_to_all, args=(0, unused_tcp_port))
     process1.start()
-    process2 = mp.Process(target=worker_all_to_all, args=(1,))
+    process2 = mp.Process(target=worker_all_to_all, args=(1, unused_tcp_port))
     process2.start()
-    process3 = mp.Process(target=worker_all_to_all, args=(2,))
+    process3 = mp.Process(target=worker_all_to_all, args=(2, unused_tcp_port))
     process3.start()
 
     _join_all(process1, process2, process3)
