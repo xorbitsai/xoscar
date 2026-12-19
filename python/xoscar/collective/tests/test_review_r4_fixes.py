@@ -47,7 +47,13 @@ import pytest
 from .. import utils as collective_utils
 from .. import xoscar_pygloo as xp
 from ..common import CollectiveReduceOp
-from ..session import CollectiveSession, create_host_store, store_check, store_set_bytes
+from ..session import (
+    CollectiveSession,
+    StoreTimeoutError,
+    create_host_store,
+    store_check,
+    store_set_bytes,
+)
 from ._helpers import assert_store_lock_deadline, find_free_port
 from ._nccl_mock import NativeBytesFakeStore, RecordingStore
 from .test_nccl_mock import (
@@ -489,45 +495,46 @@ def test_q02_early_coordinator_retry_does_not_cross_rounds():
             env.session.close(timeout=1.0)
 
 
-def test_q02_late_member_first_call_can_join_waiting_retry():
+def test_q02_late_member_first_call_can_join_waiting_retry(monkeypatch):
     """A late member that was never waiting in round A (A times out without
     any arrival) may join the coordinator's newer waiting round B on its first
     call; both construct together in B."""
-    ranks, store = make_cluster(2, timeout=0.25)
-    outcome = {"a": None, "b": None}
-
-    def coordinator_sequence():
-        try:
-            ranks[0].session.create_default_group()
-            outcome["a"] = ("ok",)
-        except BaseException as e:  # noqa: BLE001
-            outcome["a"] = (type(e).__name__, str(e))
-        try:
-            outcome["b"] = ranks[0].session.create_default_group()
-        except BaseException as e:  # noqa: BLE001
-            outcome["b"] = (type(e).__name__, str(e))
-
-    t0 = threading.Thread(target=coordinator_sequence, daemon=True)
-    t0.start()
-    time.sleep(0.33)  # A aborted at ~0.25 s; coordinator B is waiting arrivals
-    r1 = {}
+    ranks, store = make_cluster(2, timeout=1.5)
+    coordinator, member = (env.session for env in ranks)
+    token_key = (
+        f"xoscar/{coordinator.nonce}/attempt/nccl/"
+        f"{member_fingerprint((0, 1))}/current_token"
+    )
     try:
-        r1["pg"] = ranks[1].session.create_default_group()
-        r1["out"] = ("ok",)
-    except BaseException as e:  # noqa: BLE001
-        r1["out"] = (type(e).__name__, str(e))
-    t0.join(8.0)
-    assert not t0.is_alive()
-    assert outcome["a"] is not None and outcome["a"][0] == "StoreTimeoutError", outcome
-    assert r1["out"][0] == "ok", r1
-    assert isinstance(outcome["b"], object) and not isinstance(
-        outcome["b"], tuple
-    ), outcome["b"]
-    assert outcome["b"].adapter.comm_id == r1["pg"].adapter.comm_id
-    for env in ranks:
-        assert len(env.recorder.of("nccl_init")) == 1
-        with contextlib.suppress(Exception):
-            env.session.close(timeout=1.0)
+        with pytest.raises(StoreTimeoutError, match="confirm participation"):
+            coordinator.create_default_group()
+        first_token = store.data[token_key]
+        assert not any(env.recorder.of("nccl_init") for env in ranks)
+
+        # Wait for publication of B instead of guessing when A will expire.
+        published = threading.Event()
+        original_set = store.set
+
+        def observe_set(key, value):
+            original_set(key, value)
+            if key == token_key and store.data[key] != first_token:
+                published.set()
+
+        def join_retry():
+            assert published.wait(5.0), "retry did not publish a fresh token"
+            return member.create_default_group()
+
+        monkeypatch.setattr(store, "set", observe_set)
+        root_pg, member_pg = _run_concurrent(
+            [coordinator.create_default_group, join_retry], timeout=8.0
+        )
+        assert root_pg.adapter.comm_id == member_pg.adapter.comm_id
+        for env in ranks:
+            assert len(env.recorder.of("nccl_init")) == 1
+    finally:
+        for env in ranks:
+            with contextlib.suppress(Exception):
+                env.session.close(timeout=1.0)
 
 
 def test_q02_all_members_fail_round_a_then_retry_b_succeeds():
@@ -866,10 +873,10 @@ def test_q05_control_write_lock_wait_is_bounded():
         th = threading.Thread(target=getter, daemon=True)
         th.start()
         assert server.get_started.wait(3.0)
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         with pytest.raises(RuntimeError) as excinfo:
             store.set_bytes("other", b"v", timeout_ms=30)
-        elapsed = time.monotonic() - t0
+        elapsed = time.perf_counter() - t0
         msg = str(excinfo.value)
         assert "timed out" not in msg.lower(), msg
         assert "deadline" in msg.lower() and "SET" in msg, msg

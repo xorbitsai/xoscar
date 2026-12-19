@@ -1207,27 +1207,27 @@ def test_lock_contention_bounds_check_and_wait_by_total_deadline():
         assert thread_a.is_alive()
         # A holds activeOpLock_ now, blocked in the gated GET response.
 
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         with pytest.raises(RuntimeError) as excinfo:
             store.check(["gated"], timeout_ms=30)
-        check_elapsed = time.monotonic() - t0
+        check_elapsed = time.perf_counter() - t0
         check_msg = str(excinfo.value)
         assert "timed out" not in check_msg.lower(), check_msg
         assert "CHECK" in check_msg and "deadline" in check_msg.lower(), check_msg
         assert_store_lock_deadline(check_elapsed, 30)
 
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         with pytest.raises(StoreTimeoutError) as excinfo:
             store_wait(store, ["gated"], 0.03)
-        wait_elapsed = time.monotonic() - t0
+        wait_elapsed = time.perf_counter() - t0
         wait_msg = str(excinfo.value)
         assert "timed out" in wait_msg.lower(), wait_msg
         assert_store_lock_deadline(wait_elapsed, 30)
 
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         with pytest.raises(RuntimeError) as excinfo:
             store.get_bytes("gated", timeout_ms=30)
-        get_elapsed = time.monotonic() - t0
+        get_elapsed = time.perf_counter() - t0
         get_msg = str(excinfo.value)
         assert "timed out" not in get_msg.lower(), get_msg
         assert "GET" in get_msg and "deadline" in get_msg.lower(), get_msg

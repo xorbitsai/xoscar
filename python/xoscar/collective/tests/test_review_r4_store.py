@@ -941,10 +941,11 @@ def test_q05_write_lock_wait_timeout_does_not_touch_other_threads_connection():
             ),
         ]
         for rpc, call in calls:
-            t0 = time.monotonic()
+            # Older Windows Python uses coarse ticks for monotonic().
+            t0 = time.perf_counter()
             with pytest.raises(RuntimeError) as excinfo:
                 call()
-            elapsed = time.monotonic() - t0
+            elapsed = time.perf_counter() - t0
             message = _assert_non_timeout_error(excinfo, mentions=(rpc, "deadline"))
             assert "40" in message, message
             assert "in-progress" in message.lower(), message
