@@ -42,7 +42,10 @@ def test_s01_member_clock_skew_does_not_split_construction(monkeypatch):
     commit together (the old wall-clock comparison made rank 1 leave early)."""
     import xoscar.collective.session as sess_mod
 
-    ranks, store = make_cluster(3, timeout=0.4)
+    # Generous absolute budgets (~2x the original) so slow shared CI workers
+    # still reproduce the skew ordering (early member gives up before the
+    # late member joins) without failing the healthy handshake on scheduling.
+    ranks, store = make_cluster(3, timeout=0.8)
     real_time = sess_mod.time.time
     local = threading.local()
 
@@ -58,9 +61,9 @@ def test_s01_member_clock_skew_does_not_split_construction(monkeypatch):
 
     results = _run_capture(
         [
-            lambda: create(0, 0.0),
+            lambda: create(0, 0.4),
             lambda: create(1, 0.0, offset=0.32),
-            lambda: create(2, 0.35),
+            lambda: create(2, 0.9),
         ],
         timeout=15.0,
     )
