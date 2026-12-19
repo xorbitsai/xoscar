@@ -2132,7 +2132,7 @@ class CollectiveSession:
                         )
                         raise StoreTimeoutError(abort_reason)
                     if kind == "commit":
-                        joins = result_record.get("joins") or {}
+                        commit_joins = result_record.get("joins") or {}
                         if commit_joins.get(str(group_rank)) == req_id:
                             return _member_await_execute()
                         message = (
