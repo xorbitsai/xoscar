@@ -2482,7 +2482,9 @@ class CollectiveSession:
             e.__traceback__ = None
             e.__context__ = None
             e.__cause__ = None
-            raise
+            # Before Python 3.11 a bare raise restores the original traceback,
+            # including frames that can keep the failed TCPStore alive.
+            raise e from None
         self._finish_build(name, generation, pg, op)
         return pg
 

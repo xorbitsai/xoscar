@@ -17,6 +17,7 @@ limitations under the License. */
 #include <array>
 #include <cassert>
 #include <condition_variable>
+#include <exception>
 #include <fcntl.h>
 #include <iostream>
 #include <system_error>
@@ -718,8 +719,12 @@ public:
         // Block until callback has been registered successfully
         std::unique_lock<std::mutex> callbackRegistrationLock(
             callbackRegistrationMutex_);
-        callbackRegisteredCV_.wait(callbackRegistrationLock,
-                                   [&] { return callbackRegisteredData_; });
+        callbackRegisteredCV_.wait(callbackRegistrationLock, [&] {
+            return callbackRegisteredData_ || failure_;
+        });
+        if (!callbackRegisteredData_) {
+            std::rethrow_exception(failure_);
+        }
 
         // Reset payload for next callback
         callbackRegisteredData_ = false;
@@ -742,12 +747,25 @@ private:
     std::mutex callbackRegistrationMutex_{};
     std::condition_variable callbackRegisteredCV_{};
     bool callbackRegisteredData_ = false;
+    std::exception_ptr failure_;
 };
 
 // TCPStoreListener class methods
 TCPStoreWorkerDaemon::TCPStoreWorkerDaemon(Socket &&listenSocket)
     : BackgroundThread{std::move(listenSocket)} {
-    daemonThread_ = std::thread{&TCPStoreWorkerDaemon::run, this};
+    // A disconnect on the callback channel must not terminate the process
+    // or strand a concurrent watchKey registration.
+    daemonThread_ = std::thread([this] {
+        try {
+            run();
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(callbackRegistrationMutex_);
+                failure_ = std::current_exception();
+            }
+            callbackRegisteredCV_.notify_all();
+        }
+    });
 }
 
 TCPStoreWorkerDaemon::~TCPStoreWorkerDaemon() { dispose(); }
@@ -810,12 +828,11 @@ void TCPStoreWorkerDaemon::run() {
         // 0
         char data;
         int ret = recv(fds[0].fd, &data, 1, MSG_PEEK);
+        if (ret == SOCKET_ERROR) {
+            throw std::system_error(WSAGetLastError(), std::system_category());
+        }
         if (ret == 0) {
-            auto rvData = WaitForSingleObject(ghStopEvent_, 0);
-            if (rvData != WAIT_TIMEOUT) {
-                break;
-            }
-            continue;
+            throw std::runtime_error("TCPStore callback channel closed");
         }
 
         // valid request, perform callback logic
@@ -860,8 +877,14 @@ void TCPStoreWorkerDaemon::run() {
         // 0
         char data = 0;
         int ret = recv(fds[1].fd, &data, 1, MSG_PEEK);
+        if (ret < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            throw std::system_error(errno, std::system_category());
+        }
         if (ret == 0) {
-            continue;
+            throw std::runtime_error("TCPStore callback channel closed");
         }
 
         // valid request, perform callback logic
