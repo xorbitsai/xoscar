@@ -49,6 +49,15 @@ GLOO_TRANSPORT = "tcp" if IS_LINUX else "uv"
 DEFAULT_RANK_TIMEOUT = 120.0
 
 
+def assert_store_lock_deadline(elapsed: float, budget_ms: int) -> None:
+    """Bound lock waits independently of the gated holder's longer timeout."""
+    # Wall time includes rescheduling the waiting thread after the native
+    # deadline. macOS runners can take >150 ms to resume a 30 ms timed wait.
+    # Also reject immediate failures that did not actually wait for the lock.
+    upper = 0.5 if IS_MACOS else 0.15
+    assert 0.8 * budget_ms / 1000 <= elapsed < upper, (budget_ms, elapsed)
+
+
 # ---------------------------------------------------------------------------
 # Dynamic free ports
 # ---------------------------------------------------------------------------

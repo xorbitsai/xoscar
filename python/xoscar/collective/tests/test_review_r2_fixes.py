@@ -58,22 +58,34 @@ def _run_capture(functions, timeout=30.0):
 # R01 — single terminal decision for an attempt (all enter or none)
 # ---------------------------------------------------------------------------
 def test_r01_early_member_timeout_before_late_member_does_not_split_commit():
-    """Rank 1 waits from t=0; root publishes at .21s; rank 2 joins at .48s;
-    timeout is .38s.  The old per-process deadline made rank 1 leave at .38s
-    while root+rank 2 entered native init.  With the coordinator-arbitrated
-    attempt rank 1 waits for the decision (canonical deadline .59s), all three
-    commit, and all three constructors run."""
-    ranks, store = make_cluster(3, timeout=0.38)
+    """Rank 2 joins after rank 1's original deadline but before root's.
+
+    Anchor both delays to the first token poll, so thread startup cannot
+    change the ordering under load. All three constructors must run.
+    """
+    ranks, store = make_cluster(3, timeout=2.0)
+    polling = threading.Event()
+    member = ranks[1].session.store
+    check = member.check
+
+    def observe_poll(keys, *args):
+        if any(key.endswith("/current_token") for key in keys):
+            polling.set()
+        return check(keys, *args)
+
+    member.check = observe_poll
 
     def create(rank, delay):
-        time.sleep(delay)
+        if delay:
+            assert polling.wait(5.0)
+            time.sleep(delay)
         return ranks[rank].session.create_default_group()
 
     results = _run_capture(
         [
-            lambda: create(0, 0.21),
+            lambda: create(0, 1.0),
             lambda: create(1, 0.0),
-            lambda: create(2, 0.48),
+            lambda: create(2, 2.25),
         ],
         timeout=15.0,
     )
@@ -339,13 +351,14 @@ def test_r05_pg_close_waiter_and_owner_share_absolute_deadline():
         def owner():
             t0 = time.monotonic()
             try:
-                pg.close(timeout=0.4)
+                pg.close(timeout=1.5)
                 owner_out["out"] = ("returned", time.monotonic() - t0)
             except BaseException as e:  # noqa: BLE001
                 owner_out["out"] = (type(e).__name__, time.monotonic() - t0)
 
         def waiter():
-            time.sleep(0.05)
+            with pg._close_cond:
+                assert pg._close_cond.wait_for(lambda: pg._close_owner is not None, 5)
             t0 = time.monotonic()
             try:
                 pg.close(timeout=0.1)
@@ -360,9 +373,9 @@ def test_r05_pg_close_waiter_and_owner_share_absolute_deadline():
         ta.join(10.0)
         tb.join(10.0)
         assert waiter_out["out"][0] == "TimeoutError", waiter_out
-        assert waiter_out["out"][1] < 0.25, waiter_out
+        assert 0.08 <= waiter_out["out"][1] < 0.6, waiter_out
         assert owner_out["out"][0] == "TimeoutError", owner_out
-        assert 0.3 <= owner_out["out"][1] < 1.5, owner_out
+        assert 1.4 <= owner_out["out"][1] < 3.0, owner_out
         assert pg.state == "draining"
         pg.close(timeout=1.0)
         assert pg.state == "closed"

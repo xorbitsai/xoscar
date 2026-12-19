@@ -759,13 +759,15 @@ def test_s01_lost_giveup_abort_rpc_with_delayed_commit_all_members_enter():
     the coordinator's commit is delayed past the member give-up deadline.  The
     member must verify the decision through its extra grace and honour the
     commit (all enter), not fail the session and leave the others constructing."""
-    ranks, store = make_cluster(2, timeout=0.2)
+    ranks, store = make_cluster(2, timeout=1.5)
+    abort_attempted = threading.Event()
     coord_store = ranks[0].session.store
     orig_commit = coord_store.compare_set
 
     def delayed_commit(key, expected, desired):
         if b'"decision":"commit"' in bytes(desired):
-            time.sleep(0.55)
+            # The member must actually attempt arbitration before commit.
+            assert abort_attempted.wait(8.0)
         return orig_commit(key, expected, desired)
 
     coord_store.compare_set = delayed_commit
@@ -774,6 +776,7 @@ def test_s01_lost_giveup_abort_rpc_with_delayed_commit_all_members_enter():
 
     def lost_abort(key, expected, desired):
         if b'"decision":"abort"' in bytes(desired):
+            abort_attempted.set()
             raise OSError("simulated lost giveup abort BEFORE apply")
         return orig_abort(key, expected, desired)
 

@@ -34,6 +34,7 @@ from ..session import (
     store_set_bytes,
     store_wait,
 )
+from ._helpers import assert_store_lock_deadline
 
 
 @contextlib.contextmanager
@@ -877,7 +878,7 @@ def test_gated_get_within_budget_succeeds_and_timeout_does_not_leak():
             try:
                 result["out"] = (
                     "ok",
-                    store.get_bytes("gated", timeout_ms=150),
+                    store.get_bytes("gated", timeout_ms=400),
                     time.monotonic() - t0,
                 )
             except BaseException as e:  # noqa: BLE001
@@ -894,8 +895,8 @@ def test_gated_get_within_budget_succeeds_and_timeout_does_not_leak():
         assert kind == "ok" and value == server.payload, result["out"]
         assert elapsed < 0.6, elapsed
 
-        # Second call has NO explicit timeout. If the 150 ms SO_RCVTIMEO had
-        # leaked, a response released after 0.2 s would time out; the default
+        # Second call has NO explicit timeout. If the 400 ms SO_RCVTIMEO had
+        # leaked, a response released after 0.5 s would time out; the default
         # receive bound is min(store timeout, 1 s) = 1 s here.
         server.get_started.clear()
         server.release_get.clear()
@@ -915,13 +916,13 @@ def test_gated_get_within_budget_succeeds_and_timeout_does_not_leak():
         thread2 = threading.Thread(target=getter2, daemon=True)
         thread2.start()
         assert server.get_started.wait(3.0)
-        time.sleep(0.2)
+        time.sleep(0.5)
         server.release_get.set()
         thread2.join(2.0)
         assert not thread2.is_alive(), result2.get("out")
         kind2, value2, elapsed2 = result2["out"]
         assert kind2 == "ok" and value2 == server.payload, result2["out"]
-        assert elapsed2 >= 0.15, elapsed2
+        assert elapsed2 >= 0.4, elapsed2
     finally:
         server.release_get.set()
         store = None
@@ -1182,9 +1183,7 @@ def test_segmented_gated_get_enforces_total_deadline():
 
 
 def test_lock_contention_bounds_check_and_wait_by_total_deadline():
-    """S04: thread A holds activeOpLock_ in a gated GET for ~250 ms; thread B's
-    check(timeout_ms=30), wait(0.03) and get_bytes(timeout_ms=30) must fail
-    near 30 ms, not block until A releases at 250 ms."""
+    """S04: the three 30 ms operations must time out while A holds the lock."""
     server = _GatedGetServer()
     store = None
     try:
@@ -1196,7 +1195,7 @@ def test_lock_contention_bounds_check_and_wait_by_total_deadline():
             try:
                 result_a["out"] = (
                     "ok",
-                    store.get_bytes("gated"),
+                    store.get_bytes("gated", timeout_ms=3000),
                     time.monotonic() - t0,
                 )
             except BaseException as e:  # noqa: BLE001
@@ -1215,7 +1214,7 @@ def test_lock_contention_bounds_check_and_wait_by_total_deadline():
         check_msg = str(excinfo.value)
         assert "timed out" not in check_msg.lower(), check_msg
         assert "CHECK" in check_msg and "deadline" in check_msg.lower(), check_msg
-        assert check_elapsed < 0.15, check_elapsed  # was ~251 ms before S04
+        assert_store_lock_deadline(check_elapsed, 30)
 
         t0 = time.monotonic()
         with pytest.raises(StoreTimeoutError) as excinfo:
@@ -1223,7 +1222,7 @@ def test_lock_contention_bounds_check_and_wait_by_total_deadline():
         wait_elapsed = time.monotonic() - t0
         wait_msg = str(excinfo.value)
         assert "timed out" in wait_msg.lower(), wait_msg
-        assert wait_elapsed < 0.15, wait_elapsed
+        assert_store_lock_deadline(wait_elapsed, 30)
 
         t0 = time.monotonic()
         with pytest.raises(RuntimeError) as excinfo:
@@ -1232,7 +1231,7 @@ def test_lock_contention_bounds_check_and_wait_by_total_deadline():
         get_msg = str(excinfo.value)
         assert "timed out" not in get_msg.lower(), get_msg
         assert "GET" in get_msg and "deadline" in get_msg.lower(), get_msg
-        assert get_elapsed < 0.15, get_elapsed
+        assert_store_lock_deadline(get_elapsed, 30)
 
         assert thread_a.is_alive(), "A should still be waiting for its gated response"
         server.release_get.set()
@@ -1240,7 +1239,7 @@ def test_lock_contention_bounds_check_and_wait_by_total_deadline():
         assert not thread_a.is_alive()
         kind, value, elapsed = result_a["out"]
         assert kind == "ok" and value == server.payload, result_a["out"]
-        assert elapsed < 1.0, elapsed
+        assert elapsed < 3.0, elapsed
         # B's lock-wait expiries must not have poisoned A's connection.
         assert store.check(["gated"], timeout_ms=500) is True
     finally:

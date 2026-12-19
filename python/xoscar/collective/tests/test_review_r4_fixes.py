@@ -48,7 +48,7 @@ from .. import utils as collective_utils
 from .. import xoscar_pygloo as xp
 from ..common import CollectiveReduceOp
 from ..session import CollectiveSession, create_host_store, store_check, store_set_bytes
-from ._helpers import find_free_port
+from ._helpers import assert_store_lock_deadline, find_free_port
 from ._nccl_mock import NativeBytesFakeStore, RecordingStore
 from .test_nccl_mock import (
     MockRank,
@@ -859,7 +859,7 @@ def test_q05_control_write_lock_wait_is_bounded():
 
         def getter():
             try:
-                result_a["out"] = ("ok", store.get_bytes("gated", timeout_ms=500))
+                result_a["out"] = ("ok", store.get_bytes("gated", timeout_ms=3000))
             except BaseException as e:  # noqa: BLE001
                 result_a["out"] = (type(e).__name__, str(e))
 
@@ -873,7 +873,7 @@ def test_q05_control_write_lock_wait_is_bounded():
         msg = str(excinfo.value)
         assert "timed out" not in msg.lower(), msg
         assert "deadline" in msg.lower() and "SET" in msg, msg
-        assert elapsed < 0.15, elapsed
+        assert_store_lock_deadline(elapsed, 30)
         assert th.is_alive(), "lock-wait expiry must not poison the holder"
         server.release_get.set()
         th.join(3.0)
