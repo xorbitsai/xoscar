@@ -152,6 +152,12 @@ def test_reduce_scatter_native_rejects_over_limit_before_buffer_access(
     itemsize = np.dtype(np_dtype).itemsize
     limit = INT32_MAX // itemsize
     over = limit + 1
+    if over > INT32_MAX:
+        pytest.skip(
+            "native reduce_scatter recvElems is vector<int>; int8/uint8 "
+            "over-limit counts cannot be represented through the direct "
+            "binding (Python validation and the arithmetic helper cover it)"
+        )
     ctx = xp.rendezvous.Context(0, 2)
     buf = np.zeros(2, dtype=np_dtype)  # only satisfies the pointer arguments
     with pytest.raises(ValueError, match="exceeds INT_MAX"):
@@ -362,7 +368,10 @@ def _custom_store_exception_worker(rank, port):
             # The callback was reached with the prefix applied, and an
             # exception unwound through the virtual call + released-GIL scope
             # without corrupting the interpreter.
-            assert failing.calls == [("set", key_prefix + "rank_0")], (
+            # Gloo's TCP transport uses "0" as the first connectFullMesh key;
+            # the libuv transport uses "rank_0".
+            first_key = key_prefix + ("0" if IS_LINUX else "rank_0")
+            assert failing.calls == [("set", first_key)], (
                 mode,
                 release_gil,
                 failing.calls,
