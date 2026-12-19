@@ -1506,9 +1506,12 @@ def test_alltoall_grouped_exception_safety_and_failed_group_recovery():
         pg3.alltoall(env3.arr((6,), ptr=0x1000), env3.arr((6,), ptr=0x2000))
     assert excinfo.value is body_boom
     notes = getattr(excinfo.value, "__notes__", [])
-    assert any(
-        "groupEnd also failed" in note and "end boom too" in note for note in notes
-    )
+    # BaseException.add_note is Python 3.11+; on 3.10 the optional note is
+    # simply absent (the original body error is still preserved).
+    if hasattr(excinfo.value, "add_note"):
+        assert any(
+            "groupEnd also failed" in note and "end boom too" in note for note in notes
+        )
     assert adapter3.group_start_calls == 1 and adapter3.group_end_calls == 1
     assert adapter3.abort_calls == 1 and pg3.failed
 

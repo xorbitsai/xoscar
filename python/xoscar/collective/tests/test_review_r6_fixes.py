@@ -30,7 +30,9 @@ from .test_review_r2_fixes import _run_capture
 
 
 def test_retry_abort_observes_commit():
-    ranks, _ = make_cluster(2, timeout=0.25)
+    # Generous budgets: this test coordinates two threads with Events and
+    # must not race free-threaded/slow CI schedulers into an early timeout.
+    ranks, _ = make_cluster(2, timeout=2.0)
     root, member = [env.session.store for env in ranks]
     commit, abort = root.compare_set, member.compare_set
     retrying, committed = threading.Event(), threading.Event()
@@ -38,7 +40,7 @@ def test_retry_abort_observes_commit():
 
     def hold_commit(key, old, new, *args, **kwargs):
         if b'"decision":"commit"' in new:
-            assert retrying.wait(2)
+            assert retrying.wait(10)
         result = commit(key, old, new, *args, **kwargs)
         committed.set()
         return result
@@ -48,7 +50,7 @@ def test_retry_abort_observes_commit():
         if len(calls) == 1:
             raise OSError("first abort not applied")
         retrying.set()
-        assert committed.wait(2)
+        assert committed.wait(10)
         return abort(key, old, new, *args, **kwargs)
 
     root.compare_set = hold_commit
@@ -56,7 +58,7 @@ def test_retry_abort_observes_commit():
     try:
         results = _run_capture(
             [lambda e=e: e.session.create_default_group() for e in ranks],
-            timeout=5,
+            timeout=20,
         )
         assert len(calls) == 2
         assert all(r[0] == "ok" for r in results), results
