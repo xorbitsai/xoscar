@@ -403,6 +403,11 @@ def test_check_existence_query_semantics_and_repeated_calls(unused_tcp_port):
         assert missing_elapsed < 2.0, missing_elapsed
 
         store_set_bytes(client, probe, b"ready")
+        # SET is write-only and the client/server sockets are serviced by
+        # independent daemon threads.  Make sure the daemon applied the SET
+        # before timing server-side CHECK calls; otherwise a busy CI runner
+        # can observe the key as still absent here (seen on ubuntu 3.13).
+        assert store_check(client, [probe]) is True
         t0 = time.monotonic()
         for _ in range(100):
             assert server.check([probe]) is True
