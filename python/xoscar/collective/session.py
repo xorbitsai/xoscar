@@ -2601,16 +2601,19 @@ class CollectiveSession:
                     "tearing down this session"
                 )
             while True:
-                if self._close_complete:
-                    return
-                if self._close_owner is None:
-                    break
+                # A notification can arrive in time but the waiter may not
+                # reacquire the lock until after its deadline. Check before
+                # accepting success or taking over from a failed owner.
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
                         f"session.close: timed out after {format(effective_timeout, '.3f')}s "
                         f"waiting for another close() to finish; retry later"
                     )
+                if self._close_complete:
+                    return
+                if self._close_owner is None:
+                    break
                 self._close_cond.wait(remaining)
             self._close_owner = me
         try:

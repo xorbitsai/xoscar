@@ -22,11 +22,13 @@ import json
 import threading
 import time
 from collections import defaultdict
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from .. import process_group as pg_mod
+from .. import session as session_mod
 from .. import utils as collective_utils
 from ..core import RankActor
 from ..process_group import ProcessGroup
@@ -282,6 +284,48 @@ def test_session_close_deadline_covers_in_progress_group_build():
     assert ranks[0].session._building == {}
 
 
+@pytest.mark.parametrize("target", ["session", "group"])
+@pytest.mark.parametrize("elapsed", [0.75, 1.25])
+def test_close_handoff_rechecks_deadline(monkeypatch, target, elapsed):
+    ranks, _ = _make_event_mock_cluster(1)
+    session = ranks[0].session
+    pg = session.create_default_group()
+    obj, module = (session, session_mod) if target == "session" else (pg, pg_mod)
+    now = 10.0
+    budgets = []
+    original = pg._close_impl
+
+    def handoff(timeout):
+        nonlocal now
+        # The owner failed and notified this waiter, but reacquiring the
+        # condition lock may take the waiter past its original deadline.
+        obj._close_owner = None
+        now += elapsed
+        return True
+
+    def record_close(timeout):
+        budgets.append(timeout)
+        original(timeout)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now))
+            patch.setattr(obj, "_close_owner", -1)
+            patch.setattr(obj._close_cond, "wait", handoff)
+            patch.setattr(pg, "_close_impl", record_close)
+            if elapsed > 1:
+                with pytest.raises(TimeoutError, match="waiting for another close"):
+                    obj.close(timeout=1)
+                assert budgets == []
+                assert pg.state == "open" and session.store is not None
+            else:
+                obj.close(timeout=1)
+                assert budgets == [pytest.approx(1 - elapsed)]
+                assert pg.state == "closed"
+    finally:
+        session.close(timeout=2)
+
+
 def test_session_close_waiter_and_owner_share_absolute_deadline():
     ranks, store = _make_event_mock_cluster(1, timeout=1.0, events_complete=False)
     env = ranks[0]
@@ -303,7 +347,8 @@ def test_session_close_waiter_and_owner_share_absolute_deadline():
                 owner_out["out"] = (type(e).__name__, time.monotonic() - t0)
 
         def waiter():
-            time.sleep(0.05)
+            with pg._close_cond:
+                assert pg._close_cond.wait_for(lambda: pg._close_owner is not None, 5)
             t0 = time.monotonic()
             try:
                 env.session.close(timeout=0.1)

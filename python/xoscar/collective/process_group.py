@@ -358,6 +358,7 @@ class ProcessGroup(ABC):
                     f"close: timeout must be a finite non-negative number of "
                     f"seconds or None; got {timeout!r}"
                 )
+        deadline = None if timeout is None else time.monotonic() + timeout
         me = threading.get_ident()
         with self._close_cond:
             if self._state == "closed":
@@ -367,26 +368,33 @@ class ProcessGroup(ABC):
                     "close: reentrant close() from the thread already draining "
                     "this process group"
                 )
+            remaining = timeout
             if self._close_owner is not None:
-                # Another thread owns the drain.  Wait only up to our own
-                # timeout; the owner may finish earlier and notify us.
-                waited = self._close_cond.wait(timeout)
-                if self._state == "closed":
-                    return
-                if not waited or self._close_owner is not None:
+                # Recheck the deadline after reacquiring the condition lock.
+                # Even a timely notification can be followed by a late wakeup.
+                wait_time = (
+                    None if deadline is None else max(0.0, deadline - time.monotonic())
+                )
+                released = self._close_cond.wait_for(
+                    lambda: self._close_owner is None, wait_time
+                )
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                if not released or (remaining is not None and remaining <= 0):
                     raise TimeoutError(
                         f"close: timed out after {timeout}s waiting for another "
                         f"close() to finish draining process group "
                         f"{self._group_name!r}; retry later"
                     )
-                # Owner failed/timed out and released ownership -> retry below.
+                if self._state == "closed":
+                    return
             self._close_owner = me
             if self._state == "open":
                 self._state = "draining"
                 self._closed = True
                 self._close_cond.notify_all()
         try:
-            self._close_impl(timeout)
+            self._close_impl(remaining)
         except BaseException:
             with self._close_cond:
                 if self._close_owner == me:
