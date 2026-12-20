@@ -47,6 +47,7 @@ import asyncio
 import contextlib
 import os
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -386,6 +387,37 @@ class NcclGpuWorker(Actor):
             expected,
         )
         return int(got[0])
+
+    async def close_with_pending_allreduce(self):
+        from ... import actor_ref
+        from ..core import allreduce, destroy_process_group
+
+        cp = self._activate_device()
+        ref = await actor_ref(address=self.address, uid="RankActor")
+        pg = await ref.process_group("default")
+        adapter = pg.adapter
+        send = cp.full((4096,), self._rank + 1, dtype=cp.int32)
+        recv = cp.empty_like(send)
+        cp.cuda.Device(self._device).synchronize()
+        stream = cp.cuda.Stream(non_blocking=True)
+        release = threading.Event()
+        # Queue matching collectives behind a bounded stream callback on
+        # both ranks. The callback never calls CUDA or waits indefinitely.
+        stream.launch_host_func(lambda event: event.wait(2.0), release)
+        try:
+            await allreduce(send, recv, stream=stream)
+            start = time.perf_counter()
+            with pytest.raises(TimeoutError, match="CUDA stream"):
+                await destroy_process_group(address=self.address, timeout=0.05)
+            elapsed = time.perf_counter() - start
+            assert elapsed < 0.35, elapsed
+            assert pg.failed and pg.state == "draining"
+            assert pg.adapter is adapter and not adapter.closed
+        finally:
+            release.set()
+        assert await destroy_process_group(address=self.address, timeout=10)
+        assert pg.state == "closed" and adapter.aborted and adapter.closed
+        return elapsed
 
     async def default_suite(self):
         """All eight public collectives on the default group (world = self._world)."""
@@ -871,6 +903,24 @@ async def test_nccl_gpu_2rank_default_eight_ops_stream_and_reinit():
             "snapshot assertions still ran, but transient allocations could not be "
             "verified): " + "; ".join(sorted(set(hook_skips)))
         )
+
+
+@pytest.mark.asyncio
+async def test_nccl_gpu_timeout_abort_and_reinit():
+    cupy = _require_cupy_nccl(2)
+    devices = _devices_for_ranks(cupy, 2)
+    port = _free_port()
+    async with _gpu_pool(2, port, single_gpu_emulation=len(set(devices)) < 2) as (
+        pool,
+        addrs,
+    ):
+        workers = await _make_gpu_workers(get_context(), addrs, 2, devices)
+        await asyncio.gather(*[w.init(port) for w in workers])
+        assert await asyncio.gather(*[w.allreduce_smoke() for w in workers]) == [3, 3]
+        await asyncio.gather(*[w.close_with_pending_allreduce() for w in workers])
+        await asyncio.gather(*[w.init(port) for w in workers])
+        assert await asyncio.gather(*[w.allreduce_smoke() for w in workers]) == [3, 3]
+        assert await asyncio.gather(*[w.teardown() for w in workers]) == [True, True]
 
 
 @pytest.mark.asyncio

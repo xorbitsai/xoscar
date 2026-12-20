@@ -1266,6 +1266,7 @@ class ProcessGroupNCCL(ProcessGroup):
         self._thread_token_local = threading.local()
         self._streams_lock = threading.Lock()
         self._close_aborted = False
+        self._abort_thread: Optional[threading.Thread] = None
         self._failed = False
         self._fail_reason: Optional[str] = None
         self._local_ip = ip
@@ -1592,20 +1593,47 @@ class ProcessGroupNCCL(ProcessGroup):
                 f"{op}: process group {self.name!r} has no NCCL communicator"
             )
 
-    def _mark_failed(self, op: str, reason: str) -> None:
+    def _mark_failed(self, op: str, reason: str, *, defer_abort: bool = False) -> None:
         if self._failed:
             return
         self._failed = True
         self._fail_reason = f"{op}: {reason}"
         adapter = self._adapter
+        if adapter is None or not getattr(adapter, "supports_abort", False):
+            return
+        if not defer_abort:
+            self._abort_communicator()
+            return
+
+        # ncclCommAbort can block on outstanding device work. The close
+        # owner holds _op_lock, so no retry can race publication of the
+        # worker. Its bound method keeps the group and CUDA resources alive.
+        worker = threading.Thread(
+            target=self._abort_communicator,
+            name="xoscar-nccl-abort",
+            daemon=True,
+        )
+        worker.start()
+        self._abort_thread = worker
+
+    def _abort_communicator(self) -> None:
         try:
-            if adapter is not None and getattr(adapter, "supports_abort", False):
-                adapter.abort()
+            with self._device_context():
+                self._adapter.abort()
         except Exception:  # noqa: BLE001 - best effort abort
-            logger.exception(
-                "NCCL abort() after partial enqueue failure in group %r failed",
-                self.name,
+            logger.exception("NCCL abort failed for group %r", self.name)
+
+    def _wait_for_abort(self, deadline: Optional[float]) -> None:
+        worker = self._abort_thread
+        if worker is None:
+            return
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        worker.join(remaining)
+        if worker.is_alive():
+            raise TimeoutError(
+                f"close: NCCL abort still running for group {self.name!r}"
             )
+        self._abort_thread = None
 
     @contextlib.contextmanager
     def _nccl_group(self, op: str):
@@ -1941,25 +1969,24 @@ class ProcessGroupNCCL(ProcessGroup):
         there is **no** unbounded ``stream.synchronize()`` fallback.  On a
         drain timeout/query failure the group is marked failed and aborted
         when supported, remains in ``draining`` state with its communicator
-        reference (for a retry that skips the wait and destroys it), and
-        raises.  ``_close_impl`` can therefore be called again safely.
+        reference and stream events intact, and raises. A retry waits for
+        abort to finish within its own budget before destroying the communicator.
         """
         errors: List[BaseException] = []
         if deadline is None and timeout is not None:
             deadline = time.monotonic() + float(timeout)
+        self._wait_for_abort(deadline)
         with self._device_context():
             try:
                 self._wait_pending_streams(deadline)
             except TimeoutError as e:
-                self._mark_failed("close", str(e))
+                self._mark_failed("close", str(e), defer_abort=True)
                 self._close_aborted = True
-                self._clear_pending_streams()
                 raise
             except BaseException as e:  # noqa: BLE001 - keep teardown explicit
                 reason = f"stream synchronization failed: {type(e).__name__}: {e}"
-                self._mark_failed("close", reason)
+                self._mark_failed("close", reason, defer_abort=True)
                 self._close_aborted = True
-                self._clear_pending_streams()
                 raise RuntimeError(
                     f"close: NCCL group {self.name!r} failed to synchronize its "
                     f"streams: {e}"

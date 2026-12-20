@@ -271,6 +271,47 @@ def _basic_nccl_buffers(env):
     return send, recv
 
 
+def test_slow_nccl_abort_stays_tracked_until_close_retry(monkeypatch):
+    ranks, _ = _make_event_mock_cluster(1, events_complete=False)
+    env = ranks[0]
+    pg = env.session.create_default_group()
+    adapter = pg.adapter
+    entered = threading.Event()
+    release = threading.Event()
+    abort = adapter.abort
+
+    def slow_abort():
+        entered.set()
+        assert release.wait(5)
+        return abort()
+
+    monkeypatch.setattr(adapter, "abort", slow_abort)
+    try:
+        pg.allreduce(*_basic_nccl_buffers(env))
+        start = time.monotonic()
+        with pytest.raises(TimeoutError, match="CUDA stream"):
+            env.session.close(timeout=0.05)
+        assert time.monotonic() - start < 0.5
+        assert entered.wait(2)
+        assert pg.failed and pg.state == "draining"
+        assert pg.adapter is adapter and pg._pending_streams
+        assert env.session._groups["default"] is pg
+        with pytest.raises(TimeoutError, match="abort"):
+            env.session.close(timeout=0.05)
+        assert not adapter.closed
+        with pytest.raises(RuntimeError):
+            env.session.create_default_group()
+        assert env.session.store is not None
+    finally:
+        release.set()
+        env.session.close(timeout=3)
+    assert pg.state == "closed" and not pg._pending_streams
+    assert adapter.aborted and adapter.closed
+    assert len(env.recorder.of("nccl.abort")) == 1
+    assert len(env.recorder.of("nccl.destroy")) == 1
+    assert env.session.store is None
+
+
 def test_close_timeout_polls_done_aborts_and_retries(monkeypatch):
     ranks, store = _make_event_mock_cluster(1, events_complete=False)
     env = ranks[0]
@@ -290,7 +331,6 @@ def test_close_timeout_polls_done_aborts_and_retries(monkeypatch):
         assert 0.03 <= elapsed < 1.0, elapsed
         assert stream.sync_calls == 0
         assert "device_synchronize" not in env.recorder.kinds()
-        assert adapter.abort_calls == 1
         assert adapter.close_calls == 0
         assert pg.failed is True
         assert pg.state == "draining"
@@ -301,6 +341,7 @@ def test_close_timeout_polls_done_aborts_and_retries(monkeypatch):
         t1 = time.monotonic()
         pg.close(timeout=0.05)
         assert time.monotonic() - t1 < 0.5
+        assert adapter.abort_calls == 1
         assert adapter.close_calls == 1
         assert pg.state == "closed"
         assert pg._pending_streams == {}
@@ -327,10 +368,10 @@ def test_event_query_failure_marks_group_failed_and_bounds_close():
             pg.close(timeout=0.2)
         elapsed = time.monotonic() - t0
         assert elapsed < 1.0, elapsed
-        assert adapter.abort_calls == 1
         assert adapter.close_calls == 0
         assert pg.failed is True and pg.state == "draining"
         pg.close(timeout=0.05)
+        assert adapter.abort_calls == 1
         assert adapter.close_calls == 1 and pg.state == "closed"
     finally:
         for r in ranks:

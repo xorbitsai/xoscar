@@ -1285,6 +1285,10 @@ async def destroy_process_group(
             draining starts, new work is rejected and a timeout leaves the
             session/group available for a retry.
 
+    If an NCCL stream misses its deadline, communicator abort can continue
+    in the background. Keep outstanding buffers alive and untouched until a
+    retry succeeds. A retry waits for that abort within its own timeout.
+
     All participating ranks should call this in the same order for the same
     group.  After a full destroy the same process can call
     ``init_process_group`` again (same or different port).
