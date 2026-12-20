@@ -2037,17 +2037,16 @@ TCPStore::doCheckPrefixed(const std::vector<std::string> &prefixedKeys,
     // left behind (unlike WAIT, whose STOP_WAITING reply has no request id).
     detail::TCPClient &client = requireClient();
 
-    detail::SendBuffer buffer(
-        client, detail::QueryType::CHECK, sliceDeadline, true);
-    buffer.appendValue(static_cast<std::uint64_t>(prefixedKeys.size()));
-
-    for (const std::string &key : prefixedKeys) {
-        buffer.appendString(key);
-    }
-
     detail::CheckResponseType response{};
     bool received = false;
     try {
+        // Appending a key can flush a partial frame at the watermark.
+        detail::SendBuffer buffer(
+            client, detail::QueryType::CHECK, sliceDeadline, true);
+        buffer.appendValue(static_cast<std::uint64_t>(prefixedKeys.size()));
+        for (const std::string &key : prefixedKeys) {
+            buffer.appendString(key);
+        }
         buffer.flush();
         received = client.receiveValueUntil(response, sliceDeadline, true);
     } catch (const detail::DeadlineExceeded &) {

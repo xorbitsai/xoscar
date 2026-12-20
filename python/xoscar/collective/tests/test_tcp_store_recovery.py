@@ -131,6 +131,7 @@ class _WireStoreServer:
         self.gate_delete_key_once = False
         self.gate_delete_prefix_once = False
         self.stall_set_payload_once = False
+        self.stall_check_once = False
         self.lose_compare_once = False
         self.lose_compare_apply = True
         self.close_listener_after_lost_compare = False
@@ -344,6 +345,10 @@ class _WireStoreServer:
                         self.counts["add"] += 1
                     conn.sendall(struct.pack("<q", value))
                 elif qt == QT_CHECK:
+                    if self.stall_check_once:
+                        self.stall_check_once = False
+                        self.release_check.wait(10.0)
+                        break
                     nargs = self._recv_u64(conn)
                     if nargs is None:
                         break
@@ -964,6 +969,30 @@ def test_write_lock_wait_timeout_does_not_touch_other_threads_connection():
         assert store.check(["gated/kv"], timeout_ms=500) is True
         store.set_bytes("x/kv", b"ok", timeout_ms=500)
         assert store.get_bytes("x/kv", timeout_ms=500) == b"ok"
+
+
+@pytest.mark.parametrize("via_wait", [False, True])
+def test_check_batch_write_timeout_discards_partial_frame(via_wait):
+    with _wire_pair() as (server, store):
+        store.set_bytes("ready", b"yes")
+        assert store.check(["ready"])
+        server.stall_check_once = True
+        # Each key exceeds SendBuffer's watermark. The server stops reading
+        # after the command byte so appendString must flush into a full socket.
+        batch = ["x" * 4096] * 4096
+        if via_wait:
+            with pytest.raises(RuntimeError, match="timed out"):
+                store.wait(batch, timedelta(milliseconds=100))
+            # wait reconnects after a poll timeout.
+        else:
+            with pytest.raises(RuntimeError, match="CHECK"):
+                store.check(batch, timeout_ms=100)
+            # Direct CHECK fails closed until explicit recovery.
+            with pytest.raises(RuntimeError, match="connection is unavailable"):
+                store.check(["ready"], timeout_ms=500)
+            assert store.get_recovered("ready", timeout_ms=2000) == b"yes"
+        assert store.check(["ready"], timeout_ms=1000)
+        assert not store.check(["missing"], timeout_ms=1000)
 
 
 def test_slow_write_with_timeout_fails_bounded_and_drops_connection():
