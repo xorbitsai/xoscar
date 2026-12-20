@@ -137,6 +137,43 @@ class GlooLifecycleWorker(Actor):
         await allreduce_public(a, b, **kwargs)
         return int(b[0])
 
+    async def check_dispatch_timeout(self, peer, subgroup):
+        ref = await self._rank_ref()
+        name = subgroup or "default"
+        pg = await ref.process_group(name)
+        if subgroup:
+            pending = asyncio.create_task(self.allreduce_group(subgroup))
+        else:
+            pending = asyncio.create_task(self.new_group([0, 1]))
+
+        # Rank 1 only joins after we have observed the destroy outcome.
+        # Wait for actual native work, not just scheduling of the user task.
+        for _ in range(5000):
+            if subgroup:
+                if pg._executor is not None and pg._executor.pending_count:
+                    break
+            elif pg._session._building:
+                break
+            await asyncio.sleep(0.002)
+        else:
+            raise AssertionError("rank 0 never entered the pending operation")
+
+        destroy = asyncio.create_task(
+            destroy_process_group(
+                name, address=self.address if subgroup else None, timeout=0.05
+            )
+        )
+        done, _ = await asyncio.wait({destroy}, timeout=1)
+        assert not pending.done()
+        other = peer.allreduce_group(subgroup) if subgroup else peer.new_group([0, 1])
+        local, remote = await asyncio.gather(pending, other)
+        assert local == remote
+        with pytest.raises(TimeoutError):
+            await destroy
+        assert destroy in done, "destroy waited for the peer instead of timing out"
+        assert await ref.process_group(name) is pg
+        assert pg.state == "open"
+
     async def check_queued_destroy(self, name):
         ref = await self._rank_ref()
         pg = await ref.process_group(name)
@@ -735,6 +772,47 @@ async def test_lifecycle_subgroup_missing_member_times_out_bounded_and_default_s
 # ---------------------------------------------------------------------------
 # actor destroy/recreate, pool-level lifecycle
 # ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_destroy_timeout_during_rank_lookup(monkeypatch):
+    cancelled = asyncio.Event()
+
+    async def lookup(**kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(collective_core, "actor_ref", lookup)
+    with pytest.raises(TimeoutError, match="locating RankActor"):
+        await destroy_process_group(address="127.0.0.1:1234", timeout=0.05)
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subgroup", [False, True], ids=["new_group", "allreduce"])
+async def test_destroy_timeout_includes_actor_dispatch(subgroup):
+    port = free_tcp_port()
+    pool, addrs = await _setup_workers(3, [_base_env(port) for _ in range(3)])
+    async with pool:
+        workers = await _make_workers(get_context(), addrs, 3)
+        await asyncio.gather(*[w.init(timeout=20) for w in workers])
+        try:
+            name = None
+            if subgroup:
+                name, _ = await asyncio.gather(
+                    *[w.new_group([0, 1]) for w in workers[:2]]
+                )
+            await workers[0].check_dispatch_timeout(workers[1], name)
+            # Exercise the group again after the lock and worker have drained.
+            members = workers[:2] if subgroup else workers
+            total = 3 if subgroup else 6
+            assert await asyncio.gather(
+                *[w.allreduce_group(name or "default") for w in members]
+            ) == [total] * len(members)
+        finally:
+            await asyncio.gather(*[w.teardown() for w in workers])
+
+
 @pytest.mark.asyncio
 async def test_queued_destroy_does_not_close_live_groups_after_deadline():
     port = free_tcp_port()

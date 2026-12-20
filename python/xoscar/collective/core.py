@@ -91,7 +91,7 @@ from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
-from .. import Actor, actor_ref
+from .. import Actor, actor_ref, no_lock
 from ..context import get_context
 from ..core import LocalActorRef
 from ..errors import ActorNotExist
@@ -343,9 +343,8 @@ async def _await_task_even_if_cancelled(task: Any) -> Any:
     return task.result(), None, cancelled
 
 
-async def _run_teardown(timeout: float, fn: Any, *args: Any) -> Any:
-    """Include time queued behind rendezvous work in the close deadline."""
-    deadline = time.monotonic() + timeout
+async def _run_teardown(deadline: float, fn: Any, *args: Any) -> Any:
+    """Use the same deadline for actor dispatch, worker queueing and close."""
 
     def invoke():
         remaining = deadline - time.monotonic()
@@ -457,6 +456,12 @@ def _check_nccl_available(op: str) -> None:
 
 class RankActor(Actor):
     _device_id: Optional[int]
+
+    def _create_lock(self):
+        # Retain the lock used by both local and RPC dispatch so teardown
+        # can bound acquisition without changing other methods' locking.
+        self._dispatch_lock = super()._create_lock()
+        return self._dispatch_lock
 
     def __init__(
         self,
@@ -694,7 +699,9 @@ class RankActor(Actor):
         self._initialized = False
         self.name_to_pg = defaultdict(dict)
 
-    async def _full_teardown(self, timeout: Optional[float] = None) -> None:
+    async def _full_teardown(
+        self, timeout: Optional[float] = None, *, deadline: Optional[float] = None
+    ) -> None:
         """Drain/close the session off the actor event loop (F02).
 
         On a close timeout the session (and its draining groups/store/env
@@ -714,12 +721,13 @@ class RankActor(Actor):
         session = self._session
         if session is None:
             return
-        effective_timeout = (
-            session.timeout
-            if timeout is None
-            else resolve_timeout(timeout, op="destroy_process_group")
-        )
-        _result, exc, cancelled = await _run_teardown(effective_timeout, session.close)
+        if deadline is None:
+            deadline = time.monotonic() + (
+                session.timeout
+                if timeout is None
+                else resolve_timeout(timeout, op="destroy_process_group")
+            )
+        _result, exc, cancelled = await _run_teardown(deadline, session.close)
         if exc is not None:
             if cancelled:
                 logger.error(
@@ -875,6 +883,7 @@ class RankActor(Actor):
         self._ensure_device_context()
         return result
 
+    @no_lock
     async def destroy_process_group(
         self, group_name: Optional[str] = None, *, timeout: Optional[float] = None
     ) -> bool:
@@ -885,22 +894,41 @@ class RankActor(Actor):
         out close leaves the draining session/group registered for a retry.
         """
         name = normalize_group_name(group_name, op="destroy_process_group")
-        if name == "default":
-            if self._session is None:
-                return False
-            await self._full_teardown(timeout)
-            return True
         session = self._session
         if session is None:
             return False
-        effective_timeout = (
+        budget = (
             session.timeout
             if timeout is None
             else resolve_timeout(timeout, op="destroy_process_group")
         )
-        dropped, exc, cancelled = await _run_teardown(
-            effective_timeout, session.drop, name
-        )
+        deadline = time.monotonic() + budget
+        # Automatic dispatch would wait for new_group or a collective before
+        # starting the timer. Acquire the very same lock with a deadline.
+        try:
+            await asyncio.wait_for(self._dispatch_lock.acquire(), timeout=budget)
+        except asyncio.TimeoutError:
+            raise TimeoutError(
+                "collective teardown timed out waiting for RankActor"
+            ) from None
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "collective teardown timed out waiting for RankActor"
+                )
+            if self._session is not session:
+                return False
+            if name == "default":
+                await self._full_teardown(deadline=deadline)
+                return True
+            return await self._drop_subgroup(session, name, deadline)
+        finally:
+            self._dispatch_lock.release()
+
+    async def _drop_subgroup(
+        self, session: CollectiveSession, name: str, deadline: float
+    ) -> bool:
+        dropped, exc, cancelled = await _run_teardown(deadline, session.drop, name)
         if exc is not None:
             # Keep the actor's mapping while the group is draining so a retry
             # can find and finish it; pop it if the group fully closed anyway.
@@ -1230,11 +1258,12 @@ async def destroy_process_group(
         address (str, optional): Actor address; defaults to
             ``COLLECTIVE_RANK_ADDRESS``.
         timeout (float, optional): Maximum seconds for one drain/teardown
-            attempt, including time queued on the rendezvous worker and
-            draining groups, executors and streams. Defaults
-            to the session timeout. If the deadline expires in the queue,
-            no teardown runs. Once draining starts, new work is rejected
-            and a timeout leaves the session/group available for a retry.
+            attempt, including waiting for the RankActor lock, queueing on
+            the rendezvous worker and draining groups, executors and streams.
+            Defaults to the session timeout. If the deadline expires while
+            waiting for dispatch or in the queue, no teardown runs. Once
+            draining starts, new work is rejected and a timeout leaves the
+            session/group available for a retry.
 
     All participating ranks should call this in the same order for the same
     group.  After a full destroy the same process can call
@@ -1242,11 +1271,28 @@ async def destroy_process_group(
     """
     name = normalize_group_name(group_name, op="destroy_process_group")
     if timeout is not None:
-        resolve_timeout(timeout, op="destroy_process_group")
-    if address is None:
-        ref = await _get_rank_actor_ref()
+        timeout = resolve_timeout(timeout, op="destroy_process_group")
+    lookup = (
+        _get_rank_actor_ref()
+        if address is None
+        else actor_ref(address=address, uid=_RANK_ACTOR_UID)
+    )
+    if timeout is None:
+        ref = await lookup
     else:
-        ref = await actor_ref(address=address, uid=_RANK_ACTOR_UID)
+        # Bound lookup separately. Cancelling a dispatched teardown could
+        # otherwise leave the caller unsure whether close already started.
+        deadline = time.monotonic() + timeout
+        try:
+            ref = await asyncio.wait_for(lookup, timeout=timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError(
+                "collective teardown timed out locating RankActor"
+            ) from None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("collective teardown timed out locating RankActor")
+        timeout = max(MIN_TIMEOUT_SECONDS, remaining)
     return await ref.destroy_process_group(name, timeout=timeout)
 
 
