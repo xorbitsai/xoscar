@@ -707,6 +707,87 @@ async def test_lifecycle_subgroup_missing_member_times_out_bounded_and_default_s
 # actor destroy/recreate, pool-level lifecycle
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_destroy", [False, True])
+async def test_reinit_rejected_during_actor_destroy(monkeypatch, cancel_destroy):
+    loop = asyncio.get_running_loop()
+    closing_group = asyncio.Event()
+    closing_actor = asyncio.Event()
+    actor_started = threading.Event()
+    release_actor = threading.Event()
+    pre_destroy = RankActor.__pre_destroy__
+
+    async def signal_destroy(self):
+        actor_started.set()
+        await pre_destroy(self)
+
+    monkeypatch.setattr(RankActor, "__pre_destroy__", signal_destroy)
+    pool = await create_actor_pool("127.0.0.1", n_process=0)
+    async with pool:
+        address = pool.external_address
+
+        async def initialize():
+            opts = ProcessGroup.Options()
+            opts.master_ip = "127.0.0.1"
+            opts.master_port = free_tcp_port()
+            await init_process_group(0, 1, address=address, pg_options=opts, timeout=10)
+
+        await initialize()
+        ref = await actor_ref(address=address, uid="RankActor")
+        actor = pool._actors[ref.uid]
+        close = actor._session.close
+
+        def paused_close(timeout):
+            # Both closes run on the same worker. Let group teardown finish
+            # only once the actor hook has started, then hold the second close.
+            if not actor_started.is_set():
+                loop.call_soon_threadsafe(closing_group.set)
+                assert actor_started.wait(20)
+            else:
+                loop.call_soon_threadsafe(closing_actor.set)
+                assert release_actor.wait(20)
+            close(timeout=timeout)
+
+        monkeypatch.setattr(actor._session, "close", paused_close)
+        group = asyncio.create_task(destroy_process_group(address=address))
+        await asyncio.wait_for(closing_group.wait(), timeout=10)
+        # Cancel the hook directly to avoid racing delivery of RPC cancellation.
+        destroy = asyncio.create_task(
+            actor.__pre_destroy__() if cancel_destroy else destroy_actor(ref)
+        )
+        try:
+            await asyncio.wait_for(closing_actor.wait(), timeout=10)
+            assert await group
+            assert not await ref.is_initialized()
+            assert not destroy.done()
+            retry = asyncio.create_task(initialize())
+            done, _ = await asyncio.wait({retry}, timeout=5)
+            if cancel_destroy:
+                destroy.cancel()
+        finally:
+            release_actor.set()
+            if cancel_destroy:
+                with pytest.raises(asyncio.CancelledError):
+                    await destroy
+            else:
+                await destroy
+
+        with pytest.raises(RuntimeError, match="being destroyed"):
+            await retry
+        assert retry in done, "reinitialization waited for actor destruction"
+        assert await has_actor(ref) is cancel_destroy
+        assert (ref.uid in pool._actors) is cancel_destroy
+
+        # A cancelled hook leaves the same actor available for reinitialization.
+        # A successful destroy allows a replacement to claim the original uid.
+        await initialize()
+        replacement = await actor_ref(address=address, uid="RankActor")
+        assert (pool._actors[ref.uid] is actor) is cancel_destroy
+        assert await replacement.is_initialized()
+        await destroy_actor(replacement)
+        assert not await has_actor(replacement)
+
+
+@pytest.mark.asyncio
 async def test_lifecycle_rank_actor_destroy_and_recreate():
     port = free_tcp_port()
     env = _base_env(port)

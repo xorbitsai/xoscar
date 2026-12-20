@@ -460,6 +460,7 @@ class RankActor(Actor):
         self._timeout = timeout
         self._session: Optional[CollectiveSession] = None
         self._initializing = False
+        self._destroying = False
         self._initialized = False
 
     @classmethod
@@ -585,14 +586,27 @@ class RankActor(Actor):
             self._timeout,
         )
 
-    def _check_not_initializing(self) -> None:
+    def _check_lifecycle_idle(self) -> None:
         if self._initializing:
             raise RuntimeError(f"RankActor at {self.address} is already initializing")
+        if self._destroying:
+            raise RuntimeError(f"RankActor at {self.address} is being destroyed")
 
     async def __pre_destroy__(self):
         # A pending __post_create__ has no published session yet. Letting
         # destroy succeed would remove the actor before creation completes.
-        self._check_not_initializing()
+        self._check_lifecycle_idle()
+        # Concurrent destroy_process_group() can clear _session while this
+        # hook awaits close. Keep the claim through removal by the pool.
+        self._destroying = True
+        try:
+            await self._close_for_actor_destroy()
+        except BaseException:
+            # A failed or cancelled hook leaves the actor registered.
+            self._destroying = False
+            raise
+
+    async def _close_for_actor_destroy(self) -> None:
         session = self._session
         if session is None:
             return
@@ -634,7 +648,7 @@ class RankActor(Actor):
         """Initialize a new or fully torn down actor."""
         # actor_ref can already find us while __post_create__ awaits the
         # worker. Claim the attempt before changing any configuration.
-        self._check_not_initializing()
+        self._check_lifecycle_idle()
         if self._initialized or self._session is not None:
             raise RuntimeError(
                 f"RankActor at {getattr(self, 'address', '?')} is already "
@@ -654,6 +668,9 @@ class RankActor(Actor):
 
     def _finalize_full_teardown(self, session: CollectiveSession) -> None:
         """Clear actor state after ``session.close()`` fully succeeded."""
+        # Only the first of two overlapping closes owns this session's cache.
+        if self._session is not session:
+            return
         address = getattr(self, "address", None)
         # T18: invalidate the entry cache and session generation token before
         # releasing the session, so no caller can keep using a cached reference
@@ -661,8 +678,7 @@ class RankActor(Actor):
         _invalidate_rank_actor_ref_cache(
             address if isinstance(address, str) and address else None
         )
-        if self._session is session:
-            self._session = None
+        self._session = None
         self._initialized = False
         self.name_to_pg = defaultdict(dict)
 
