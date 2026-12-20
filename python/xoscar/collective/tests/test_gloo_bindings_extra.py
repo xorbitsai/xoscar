@@ -59,7 +59,9 @@ def test_allreduce_algorithm_enum_and_module_symbols():
 
     # Module-level SUM / PRODUCT / ... must remain ReduceOp members; the
     # asymmetric enum must not have been exported on top of them.
-    assert xp.SUM == xp.ReduceOp.SUM
+    assert xp.RING is xp.AllreduceAlgorithm.RING
+    assert xp.BCUBE is xp.AllreduceAlgorithm.BCUBE
+    assert xp.SUM is xp.ReduceOp.SUM
     assert type(xp.SUM).__name__ == "ReduceOp"
     assert int(xp.SUM) == 0
     assert xp.ReduceOp.SUM.value == 0

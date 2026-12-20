@@ -85,14 +85,18 @@ class AllreduceAlgorithm(IntEnum):
     ``UNSPECIFIED`` has value 0 and is treated by Gloo like ``RING``; it is
     not an adaptive/automatic choice. ``SUM`` is a legacy alias kept for
     compatibility and has the same value (0) as ``UNSPECIFIED``. Module-level
-    ``SUM`` remains ``ReduceOp.SUM`` (this enum is not exported into the
-    module namespace).
+    ``SUM`` remains ``ReduceOp.SUM``. Only ``RING`` and ``BCUBE`` are also
+    exported at module level.
     """
 
     UNSPECIFIED = 0
     RING = 1
     BCUBE = 2
     SUM = 0
+
+SUM: ReduceOp
+RING: AllreduceAlgorithm
+BCUBE: AllreduceAlgorithm
 
 class Workspace:
     """Thread-safe scratch-space pool for Gloo collectives.

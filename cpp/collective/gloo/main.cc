@@ -80,6 +80,8 @@ PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
         .value("BCUBE", gloo::detail::AllreduceOptionsImpl::Algorithm::BCUBE)
         .value("SUM",
                gloo::detail::AllreduceOptionsImpl::Algorithm::UNSPECIFIED);
+    m.attr("RING") = m.attr("AllreduceAlgorithm").attr("RING");
+    m.attr("BCUBE") = m.attr("AllreduceAlgorithm").attr("BCUBE");
 
     pybind11::enum_<xoscar::glooDataType_t>(
         m, "GlooDataType_t", pybind11::arithmetic())
