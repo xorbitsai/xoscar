@@ -31,7 +31,14 @@ import time
 import numpy as np
 import pytest
 
-from ... import Actor, actor_ref, create_actor_pool, get_pool_config
+from ... import (
+    Actor,
+    actor_ref,
+    create_actor_pool,
+    destroy_actor,
+    get_pool_config,
+    has_actor,
+)
 from ...context import get_context
 from ..common import (
     RANK_ADDRESS_ENV_KEY,
@@ -481,7 +488,8 @@ async def test_lifecycle_env_absent_is_removed_after_full_destroy():
 # init failure rollback & retry
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_overlapping_init_preserves_first_session(monkeypatch):
+@pytest.mark.parametrize("operation", ["init_process_group", "destroy_actor"])
+async def test_overlapping_init_preserves_first_session(monkeypatch, operation):
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
     release = threading.Event()
@@ -506,7 +514,10 @@ async def test_overlapping_init_preserves_first_session(monkeypatch):
         first = asyncio.create_task(initialize())
         try:
             await asyncio.wait_for(entered.wait(), timeout=10)
-            second = asyncio.create_task(initialize())
+            ref = await actor_ref(address=address, uid="RankActor")
+            second = asyncio.create_task(
+                destroy_actor(ref) if operation == "destroy_actor" else initialize()
+            )
             done, _ = await asyncio.wait({second}, timeout=5)
         finally:
             release.set()
@@ -514,14 +525,21 @@ async def test_overlapping_init_preserves_first_session(monkeypatch):
         try:
             with pytest.raises(RuntimeError, match="already initializing"):
                 await second
-            assert second in done, "duplicate init waited for the first session"
+            assert second in done, f"{operation} waited for the first session"
+            # The main pool tracks allocations separately from local instances.
+            assert await has_actor(ref)
+            assert ref.uid in pool._actors
+            assert await ref.is_initialized()
             assert os.environ[RANK_ADDRESS_ENV_KEY] == address
             send = np.array([42], dtype=np.int32)
             recv = np.zeros_like(send)
             await allreduce_public(send, recv)
             np.testing.assert_array_equal(recv, send)
         finally:
-            await destroy_process_group(address=address)
+            if ref.uid in pool._actors:
+                await destroy_actor(ref)
+        assert not await has_actor(ref)
+        assert ref.uid not in pool._actors
 
 
 @pytest.mark.asyncio

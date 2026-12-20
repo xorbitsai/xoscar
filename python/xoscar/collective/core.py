@@ -585,7 +585,14 @@ class RankActor(Actor):
             self._timeout,
         )
 
+    def _check_not_initializing(self) -> None:
+        if self._initializing:
+            raise RuntimeError(f"RankActor at {self.address} is already initializing")
+
     async def __pre_destroy__(self):
+        # A pending __post_create__ has no published session yet. Letting
+        # destroy succeed would remove the actor before creation completes.
+        self._check_not_initializing()
         session = self._session
         if session is None:
             return
@@ -627,8 +634,7 @@ class RankActor(Actor):
         """Initialize a new or fully torn down actor."""
         # actor_ref can already find us while __post_create__ awaits the
         # worker. Claim the attempt before changing any configuration.
-        if self._initializing:
-            raise RuntimeError(f"RankActor at {self.address} is already initializing")
+        self._check_not_initializing()
         if self._initialized or self._session is not None:
             raise RuntimeError(
                 f"RankActor at {getattr(self, 'address', '?')} is already "
