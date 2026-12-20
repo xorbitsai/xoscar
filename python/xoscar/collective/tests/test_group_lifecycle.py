@@ -40,6 +40,7 @@ from ... import (
     has_actor,
 )
 from ...context import get_context
+from .. import core as collective_core
 from ..common import (
     RANK_ADDRESS_ENV_KEY,
     RENDEZVOUS_MASTER_IP_ENV_KEY,
@@ -136,6 +137,29 @@ class GlooLifecycleWorker(Actor):
         await allreduce_public(a, b, **kwargs)
         return int(b[0])
 
+    async def check_queued_destroy(self, name):
+        ref = await self._rank_ref()
+        pg = await ref.process_group(name)
+        executor = collective_core._get_init_executor()
+        release = threading.Event()
+        # Simulate a pending rendezvous on the shared init/teardown worker.
+        blocker = executor.submit(release.wait, 10)
+        try:
+            task = asyncio.create_task(
+                destroy_process_group(name, address=self.address, timeout=0.05)
+            )
+            done, _ = await asyncio.wait({task}, timeout=2)
+        finally:
+            release.set()
+            await asyncio.wrap_future(blocker)
+        with pytest.raises(TimeoutError, match="queue"):
+            await task
+        assert task in done, "destroy did not time out until the worker was released"
+        # Drain the queue before checking for a late, destructive close.
+        await asyncio.wrap_future(executor.submit(lambda: None))
+        assert await ref.process_group(name) is pg
+        assert pg.state == "open"
+
     async def env_snapshot(self):
         return {
             "rank_address": os.environ.get(RANK_ADDRESS_ENV_KEY),
@@ -202,6 +226,13 @@ async def _setup_workers(n, envs=None):
     addrs = [a for a in config["mapping"].keys() if a != main_addr]
     assert len(addrs) >= n, f"expected >= {n} worker addresses, got {addrs}"
     return pool, addrs[:n]
+
+
+def _local_options():
+    opts = ProcessGroup.Options()
+    opts.master_ip = "127.0.0.1"
+    opts.master_port = free_tcp_port()
+    return opts
 
 
 def _base_env(port):
@@ -501,9 +532,7 @@ async def test_overlapping_init_preserves_first_session(monkeypatch, operation):
         return create_group(self, **kwargs)
 
     monkeypatch.setattr(CollectiveSession, "create_default_group", paused_create_group)
-    opts = ProcessGroup.Options()
-    opts.master_ip = "127.0.0.1"
-    opts.master_port = free_tcp_port()
+    opts = _local_options()
     pool = await create_actor_pool("127.0.0.1", n_process=0)
     async with pool:
         address = pool.external_address
@@ -707,6 +736,117 @@ async def test_lifecycle_subgroup_missing_member_times_out_bounded_and_default_s
 # actor destroy/recreate, pool-level lifecycle
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
+async def test_queued_destroy_does_not_close_live_groups_after_deadline():
+    port = free_tcp_port()
+    pool, addrs = await _setup_workers(2, [_base_env(port) for _ in range(2)])
+    async with pool:
+        workers = await _make_workers(get_context(), addrs, 2)
+        await asyncio.gather(*[w.init(timeout=20) for w in workers])
+        try:
+            sub = await workers[0].new_group([0])
+            await workers[0].check_queued_destroy(sub)
+            assert await workers[0].allreduce_group(sub) == 1
+            await workers[0].check_queued_destroy("default")
+            assert await asyncio.gather(*[w.allreduce_group() for w in workers]) == [
+                3,
+                3,
+            ]
+        finally:
+            await asyncio.gather(*[w.teardown() for w in workers])
+
+
+@pytest.mark.asyncio
+async def test_actor_destroy_timeout_keeps_draining_session_for_retry():
+    pool = await create_actor_pool("127.0.0.1", n_process=0)
+    async with pool:
+        address = pool.external_address
+        await init_process_group(
+            0, 1, address=address, pg_options=_local_options(), timeout=1
+        )
+        ref = await actor_ref(address=address, uid="RankActor")
+        actor = pool._actors[ref.uid]
+        session = actor._session
+        pg = session.get("default")
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        recv = np.zeros(1, dtype=np.int32)
+
+        def delayed_collective():
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(15)
+            pg.allreduce(np.array([42], dtype=np.int32), recv)
+
+        work = pg.submit(delayed_collective)
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            with pytest.raises(TimeoutError):
+                await destroy_actor(ref)
+            assert await has_actor(ref)
+            assert pool._actors[ref.uid] is actor
+            assert actor._session is session and session.store is not None
+            assert os.environ[RANK_ADDRESS_ENV_KEY] == address
+            assert pg.state == "draining" and not work.done()
+        finally:
+            release.set()
+            await work
+        assert recv.tolist() == [42]
+        await destroy_actor(ref)
+        assert not await has_actor(ref)
+        assert pg.state == "closed" and session.store is None
+
+
+@pytest.mark.asyncio
+async def test_repeated_init_cancellation_closes_unpublished_store(monkeypatch):
+    opts = _local_options()
+    pool = await create_actor_pool("127.0.0.1", n_process=0)
+    async with pool:
+        address = pool.external_address
+
+        async def initialize():
+            await init_process_group(0, 1, address=address, pg_options=opts, timeout=10)
+
+        await initialize()
+        await destroy_process_group(address=address)
+        ref = await actor_ref(address=address, uid="RankActor")
+        built = []
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        build = RankActor._build_session
+
+        def pause_after_bind(self):
+            session = build(self)
+            built.append(session)  # Keep it alive to verify explicit rollback.
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(15)
+            return session
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RankActor, "_build_session", pause_after_bind)
+            task = asyncio.create_task(initialize())
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=10)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                with pytest.raises(RuntimeError, match="already initializing"):
+                    await destroy_actor(ref)
+                assert not task.done()
+                assert built[0].store is not None
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        assert built[0].closed and built[0].store is None
+        assert os.environ.get(RANK_ADDRESS_ENV_KEY) != address
+        await destroy_actor(ref)
+        assert not await has_actor(ref)
+        await initialize()
+        await destroy_actor(await actor_ref(address=address, uid="RankActor"))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_destroy", [False, True])
 async def test_reinit_rejected_during_actor_destroy(monkeypatch, cancel_destroy):
     loop = asyncio.get_running_loop()
@@ -726,10 +866,9 @@ async def test_reinit_rejected_during_actor_destroy(monkeypatch, cancel_destroy)
         address = pool.external_address
 
         async def initialize():
-            opts = ProcessGroup.Options()
-            opts.master_ip = "127.0.0.1"
-            opts.master_port = free_tcp_port()
-            await init_process_group(0, 1, address=address, pg_options=opts, timeout=10)
+            await init_process_group(
+                0, 1, address=address, pg_options=_local_options(), timeout=10
+            )
 
         await initialize()
         ref = await actor_ref(address=address, uid="RankActor")

@@ -86,6 +86,7 @@ import logging
 import numbers
 import os
 import threading
+import time
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
@@ -102,7 +103,12 @@ from .common import (
     CollectiveReduceOp,
 )
 from .process_group import ProcessGroup
-from .session import CollectiveSession, resolve_master_address, resolve_timeout
+from .session import (
+    MIN_TIMEOUT_SECONDS,
+    CollectiveSession,
+    resolve_master_address,
+    resolve_timeout,
+)
 from .utils import (
     get_rank_address_via_env,
     normalize_group_name,
@@ -302,19 +308,15 @@ async def _to_thread(fn, *args, **kwargs):
     ``asyncio.to_thread`` cannot be interrupted and would leave the thread
     racing the rollback).
     """
-    loop = asyncio.get_running_loop()
-    executor = _get_init_executor()
-    task = asyncio.ensure_future(
-        loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs))
+    task = asyncio.get_running_loop().run_in_executor(
+        _get_init_executor(), functools.partial(fn, *args, **kwargs)
     )
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        try:
-            await task
-        except BaseException:
-            pass
-        raise
+    result, exc, cancelled = await _await_task_even_if_cancelled(task)
+    if cancelled:
+        raise asyncio.CancelledError() from exc
+    if exc is not None:
+        raise exc
+    return result
 
 
 async def _await_task_even_if_cancelled(task: Any) -> Any:
@@ -339,6 +341,35 @@ async def _await_task_even_if_cancelled(task: Any) -> Any:
     if exc is not None:
         return None, exc, cancelled
     return task.result(), None, cancelled
+
+
+async def _run_teardown(timeout: float, fn: Any, *args: Any) -> Any:
+    """Include time queued behind rendezvous work in the close deadline."""
+    deadline = time.monotonic() + timeout
+
+    def invoke():
+        remaining = deadline - time.monotonic()
+        # The worker may win the dequeue race before the loop's timer fires.
+        if remaining <= 0:
+            raise TimeoutError("collective teardown deadline expired in the queue")
+        # Session timeouts have millisecond granularity. Round up only a
+        # positive sub-millisecond remainder, never an expired request.
+        return fn(*args, timeout=max(MIN_TIMEOUT_SECONDS, remaining))
+
+    work = _get_init_executor().submit(invoke)
+
+    async def wait_for_worker():
+        future = asyncio.wrap_future(work)
+        done, _ = await asyncio.wait(
+            {future}, timeout=max(0.0, deadline - time.monotonic())
+        )
+        # Cancel only work that has not started. Once running, its actual
+        # outcome determines whether to release resources or keep them for retry.
+        if not done and work.cancel():
+            raise TimeoutError("collective teardown deadline expired in the queue")
+        return await future
+
+    return await _await_task_even_if_cancelled(asyncio.create_task(wait_for_worker()))
 
 
 # ---------------------------------------------------------------------------
@@ -542,9 +573,19 @@ class RankActor(Actor):
             # be starting).  Run them on a thread; C++ releases the GIL for the
             # native store/full-mesh calls, so the actor event loop stays
             # responsive while waiting.
-            session = await _to_thread(self._build_session)
+            build = asyncio.get_running_loop().run_in_executor(
+                _get_init_executor(), self._build_session
+            )
+            # Keep a successfully constructed session even when cancelled:
+            # rollback must close its store before releasing the init claim.
+            session, exc, cancelled = await _await_task_even_if_cancelled(build)
+            if session is not None:
+                session.track_env(RANK_ADDRESS_ENV_KEY, written, previous)
+            if cancelled:
+                raise asyncio.CancelledError() from exc
+            if exc is not None:
+                raise exc
             assert session is not None
-            session.track_env(RANK_ADDRESS_ENV_KEY, written, previous)
             default_pg = await _to_thread(
                 session.create_default_group, pg_options=self._pg_options
             )
@@ -558,10 +599,11 @@ class RankActor(Actor):
             # leave the actor uninitialized so a retry can succeed.
             if session is not None:
                 try:
-                    session.close()
+                    await _to_thread(session.close)
                 except Exception:  # pragma: no cover - best effort
                     logger.exception("failed to roll back collective session")
-                session.restore_env()
+                finally:
+                    session.restore_env()
             else:
                 if os.environ.get(RANK_ADDRESS_ENV_KEY) == written:
                     if previous is _MISSING or previous is None:
@@ -600,41 +642,11 @@ class RankActor(Actor):
         # hook awaits close. Keep the claim through removal by the pool.
         self._destroying = True
         try:
-            await self._close_for_actor_destroy()
+            await self._full_teardown()
         except BaseException:
             # A failed or cancelled hook leaves the actor registered.
             self._destroying = False
             raise
-
-    async def _close_for_actor_destroy(self) -> None:
-        session = self._session
-        if session is None:
-            return
-        # R07 consistency: actor destruction may also be cancelled; wait for
-        # the already-started close thread and finalize on success before
-        # propagating cancellation (never leave a closed session referenced).
-        loop = asyncio.get_running_loop()
-        task = loop.run_in_executor(
-            _get_init_executor(),
-            functools.partial(session.close, timeout=session.timeout),
-        )
-        _res, exc, cancelled = await _await_task_even_if_cancelled(task)
-        if exc is not None:
-            logger.error(
-                "failed to tear down collective session of RankActor at %s: %r",
-                getattr(self, "address", "?"),
-                exc,
-            )
-            try:
-                session.restore_env()
-            except Exception:  # pragma: no cover - best effort
-                logger.exception(
-                    "failed to restore collective env vars on actor destroy"
-                )
-        else:
-            self._finalize_full_teardown(session)
-        if cancelled:
-            raise asyncio.CancelledError()
 
     async def reinitialize(
         self,
@@ -707,12 +719,7 @@ class RankActor(Actor):
             if timeout is None
             else resolve_timeout(timeout, op="destroy_process_group")
         )
-        loop = asyncio.get_running_loop()
-        task = loop.run_in_executor(
-            _get_init_executor(),
-            functools.partial(session.close, timeout=effective_timeout),
-        )
-        _result, exc, cancelled = await _await_task_even_if_cancelled(task)
+        _result, exc, cancelled = await _run_teardown(effective_timeout, session.close)
         if exc is not None:
             if cancelled:
                 logger.error(
@@ -891,12 +898,9 @@ class RankActor(Actor):
             if timeout is None
             else resolve_timeout(timeout, op="destroy_process_group")
         )
-        loop = asyncio.get_running_loop()
-        task = loop.run_in_executor(
-            _get_init_executor(),
-            functools.partial(session.drop, name, effective_timeout),
+        dropped, exc, cancelled = await _run_teardown(
+            effective_timeout, session.drop, name
         )
-        dropped, exc, cancelled = await _await_task_even_if_cancelled(task)
         if exc is not None:
             # Keep the actor's mapping while the group is draining so a retry
             # can find and finish it; pop it if the group fully closed anyway.
@@ -1226,10 +1230,11 @@ async def destroy_process_group(
         address (str, optional): Actor address; defaults to
             ``COLLECTIVE_RANK_ADDRESS``.
         timeout (float, optional): Maximum seconds for one drain/teardown
-            attempt (shared deadline across groups/executor/streams).  Defaults
-            to the session timeout.  On timeout the draining session/group is
-            kept so the call can be retried once in-flight work finishes;
-            new work is rejected immediately.
+            attempt, including time queued on the rendezvous worker and
+            draining groups, executors and streams. Defaults
+            to the session timeout. If the deadline expires in the queue,
+            no teardown runs. Once draining starts, new work is rejected
+            and a timeout leaves the session/group available for a retry.
 
     All participating ranks should call this in the same order for the same
     group.  After a full destroy the same process can call
