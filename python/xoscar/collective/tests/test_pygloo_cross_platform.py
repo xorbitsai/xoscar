@@ -28,6 +28,8 @@ implementation:
 from __future__ import annotations
 
 import inspect
+import sys
+import sysconfig
 
 import numpy as np
 import pytest
@@ -396,6 +398,15 @@ def test_helpers_never_require_cupy():
     # The skip reason is either None (capable machine) or a concrete string.
     reason = capability_skip_reason(min_gpus=1)
     assert reason is None or isinstance(reason, str) and reason
+
+
+def test_helpers_detect_free_threaded_build():
+    from ._helpers import detect_capabilities
+
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    assert detect_capabilities()["free_threaded"] is free_threaded
+    if free_threaded:
+        assert not sys._is_gil_enabled()
 
 
 def test_pygloo_has_expected_bindings():
