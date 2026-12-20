@@ -25,6 +25,17 @@ def test_imports_keep_gil_disabled():
     assert not sys._is_gil_enabled()
 
 
+def test_collective_helpers_detect_free_threaded_build():
+    # The shared test helpers must recognise a free-threaded interpreter and
+    # select the platform Gloo transport without importing CuPy.
+    from xoscar.collective.tests import _helpers
+
+    caps = _helpers.detect_capabilities()
+    assert caps["free_threaded"] is True
+    assert caps["gloo_transport"] in ("tcp", "uv")
+    assert not sys._is_gil_enabled()
+
+
 def test_concurrent_serialization_and_ids():
     from xoscar._utils import new_actor_id
     from xoscar.context import get_context
