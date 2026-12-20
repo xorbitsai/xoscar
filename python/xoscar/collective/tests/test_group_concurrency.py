@@ -22,6 +22,7 @@ import json
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
@@ -326,7 +327,7 @@ def test_close_handoff_rechecks_deadline(monkeypatch, target, elapsed):
         session.close(timeout=2)
 
 
-def test_session_close_waiter_and_owner_share_absolute_deadline():
+def test_session_close_waiter_and_owner_share_absolute_deadline(monkeypatch):
     ranks, store = _make_event_mock_cluster(1, timeout=1.0, events_complete=False)
     env = ranks[0]
     try:
@@ -335,40 +336,33 @@ def test_session_close_waiter_and_owner_share_absolute_deadline():
         pg.allreduce(send, recv)
         assert pg._pending_streams  # never-completing completion event
 
-        owner_out = {}
-        waiter_out = {}
+        entered = threading.Event()
+        close_impl = pg._close_impl
+
+        def signal_close(timeout):
+            # The session already put the group in draining state. Taking
+            # ownership need not notify the group's condition again.
+            entered.set()
+            return close_impl(timeout)
 
         def owner():
-            t0 = time.monotonic()
-            try:
+            start = time.monotonic()
+            with pytest.raises(TimeoutError, match="CUDA stream"):
                 env.session.close(timeout=0.4)
-                owner_out["out"] = ("returned", time.monotonic() - t0)
-            except BaseException as e:  # noqa: BLE001
-                owner_out["out"] = (type(e).__name__, time.monotonic() - t0)
+            return time.monotonic() - start
 
-        def waiter():
-            with pg._close_cond:
-                assert pg._close_cond.wait_for(lambda: pg._close_owner is not None, 5)
-            t0 = time.monotonic()
-            try:
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+            patch.setattr(pg, "_close_impl", signal_close)
+            closing = pool.submit(owner)
+            assert entered.wait(5), "owner never entered group close"
+            start = time.monotonic()
+            with pytest.raises(TimeoutError, match="waiting for another close"):
                 env.session.close(timeout=0.1)
-                waiter_out["out"] = ("returned", time.monotonic() - t0)
-            except BaseException as e:  # noqa: BLE001
-                waiter_out["out"] = (type(e).__name__, time.monotonic() - t0)
-
-        ta = threading.Thread(target=owner)
-        tb = threading.Thread(target=waiter)
-        ta.start()
-        tb.start()
-        ta.join(10.0)
-        tb.join(10.0)
-        assert not ta.is_alive() and not tb.is_alive()
-        # Waiter was bounded by its own 0.1 s deadline, not the owner's 0.4 s.
-        assert waiter_out["out"][0] == "TimeoutError", waiter_out
-        assert waiter_out["out"][1] < 0.25, waiter_out
-        # Owner itself times out at ~0.4 s and leaves state retryable.
-        assert owner_out["out"][0] == "TimeoutError", owner_out
-        assert 0.3 <= owner_out["out"][1] < 1.5, owner_out
+            elapsed = time.monotonic() - start
+            assert 0.08 <= elapsed < 0.25, elapsed
+            assert not closing.done(), "waiter outlived the owner"
+            owner_elapsed = closing.result(timeout=10)
+            assert 0.3 <= owner_elapsed < 1.5, owner_elapsed
         assert env.session._close_complete is False
         # Retry succeeds quickly (NCCL abort happened during the first close).
         t0 = time.monotonic()
