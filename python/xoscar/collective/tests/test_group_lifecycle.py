@@ -773,6 +773,61 @@ async def test_lifecycle_subgroup_missing_member_times_out_bounded_and_default_s
 # actor destroy/recreate, pool-level lifecycle
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["lookup", "lock"])
+async def test_cancel_destroy_at_dispatch_handoff(monkeypatch, stage):
+    pool = await create_actor_pool("127.0.0.1", n_process=0)
+    async with pool:
+        address = pool.external_address
+        await init_process_group(
+            0, 1, address=address, pg_options=_local_options(), timeout=10
+        )
+        ref = await actor_ref(address=address, uid="RankActor")
+        actor = pool._actors[ref.uid]
+        session = actor._session
+        pg = session.get("default")
+        lock = actor._dispatch_lock
+        entered = asyncio.Event()
+        gate = lock if stage == "lock" else asyncio.Lock()
+        await gate.acquire()
+        acquire = gate.acquire
+
+        async def wait_at_gate():
+            entered.set()
+            return await acquire()
+
+        async def lookup(**kwargs):
+            await wait_at_gate()
+            gate.release()
+            return ref
+
+        try:
+            with monkeypatch.context() as patch:
+                if stage == "lock":
+                    patch.setattr(lock, "acquire", wait_at_gate)
+                else:
+                    patch.setattr(collective_core, "actor_ref", lookup)
+                task = asyncio.create_task(
+                    destroy_process_group(address=address, timeout=5)
+                )
+                await asyncio.wait_for(entered.wait(), timeout=3)
+                # Wake the acquisition first, then cancel the caller before
+                # it can consume the completed child task's result.
+                gate.release()
+                asyncio.get_running_loop().call_soon(task.cancel)
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert not lock.locked()
+            assert actor._session is session and session.store is not None
+            assert pg.state == "open"
+            send = np.array([37], dtype=np.int32)
+            recv = np.zeros_like(send)
+            await allreduce_public(send, recv)
+            np.testing.assert_array_equal(recv, send)
+        finally:
+            await destroy_actor(ref)
+
+
+@pytest.mark.asyncio
 async def test_destroy_timeout_during_rank_lookup(monkeypatch):
     cancelled = asyncio.Event()
 

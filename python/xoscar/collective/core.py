@@ -343,6 +343,30 @@ async def _await_task_even_if_cancelled(task: Any) -> Any:
     return task.result(), None, cancelled
 
 
+async def _await_dispatch_step(
+    operation: Any, deadline: float, action: str, *, lock: Optional[asyncio.Lock] = None
+) -> Any:
+    """Bound a lookup or lock acquisition without losing caller cancellation."""
+    # On Python 3.10 wait_for can return the child's result instead of
+    # propagating cancellation when both become ready in one loop turn.
+    task = asyncio.ensure_future(operation)
+    try:
+        done, _ = await asyncio.wait(
+            {task}, timeout=max(0.0, deadline - time.monotonic())
+        )
+        if not done or time.monotonic() >= deadline:
+            raise TimeoutError(f"collective teardown timed out {action} RankActor")
+    except BaseException:
+        task.cancel()
+        result, _, _ = await _await_task_even_if_cancelled(task)
+        # A completed acquisition already owns the lock, even if the caller
+        # was cancelled before it could observe the result.
+        if lock is not None and result:
+            lock.release()
+        raise
+    return task.result()
+
+
 async def _run_teardown(deadline: float, fn: Any, *args: Any) -> Any:
     """Use the same deadline for actor dispatch, worker queueing and close."""
 
@@ -905,17 +929,13 @@ class RankActor(Actor):
         deadline = time.monotonic() + budget
         # Automatic dispatch would wait for new_group or a collective before
         # starting the timer. Acquire the very same lock with a deadline.
+        await _await_dispatch_step(
+            self._dispatch_lock.acquire(),
+            deadline,
+            "waiting for",
+            lock=self._dispatch_lock,
+        )
         try:
-            await asyncio.wait_for(self._dispatch_lock.acquire(), timeout=budget)
-        except asyncio.TimeoutError:
-            raise TimeoutError(
-                "collective teardown timed out waiting for RankActor"
-            ) from None
-        try:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    "collective teardown timed out waiting for RankActor"
-                )
             if self._session is not session:
                 return False
             if name == "default":
@@ -1283,16 +1303,8 @@ async def destroy_process_group(
         # Bound lookup separately. Cancelling a dispatched teardown could
         # otherwise leave the caller unsure whether close already started.
         deadline = time.monotonic() + timeout
-        try:
-            ref = await asyncio.wait_for(lookup, timeout=timeout)
-        except asyncio.TimeoutError:
-            raise TimeoutError(
-                "collective teardown timed out locating RankActor"
-            ) from None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("collective teardown timed out locating RankActor")
-        timeout = max(MIN_TIMEOUT_SECONDS, remaining)
+        ref = await _await_dispatch_step(lookup, deadline, "locating")
+        timeout = max(MIN_TIMEOUT_SECONDS, deadline - time.monotonic())
     return await ref.destroy_process_group(name, timeout=timeout)
 
 
