@@ -38,10 +38,9 @@ Cancellation semantics
   call cannot be interrupted.  The callable therefore runs to completion and
   the item keeps strong references to the callable, its arguments and its
   result until it returns.  The next item of the group starts strictly after
-  it (FIFO, no overtaking), so buffers/workspace referenced by the cancelled
-  call are never reused early.  The future is cancelled, so the awaiting
-  caller sees ``asyncio.CancelledError``; the result/exception of the call is
-  discarded.
+  it (FIFO, no overtaking). The raw future is cancelled immediately and the
+  result/exception is discarded. Callers that own mutable buffers can await
+  ``wait_for_cancelled_call`` before handing them back to their users.
 * **Exceptions**: an exception raised by the callable is delivered exactly
   once to the awaiting caller.  The worker catches ``BaseException``, records
   it on the item and keeps serving later items, so a failing collective never
@@ -189,6 +188,7 @@ class _WorkItem:
         "state",
         "cancel_requested",
         "cancel_accounted",
+        "cancel_waiter",
         "result",
         "exception",
     )
@@ -214,6 +214,7 @@ class _WorkItem:
         self.cancel_requested = False
         # True once the cancellation was counted in the stats exactly once.
         self.cancel_accounted = False
+        self.cancel_waiter: Optional[asyncio.Future] = None
         self.result: Any = None
         self.exception: Optional[BaseException] = None
 
@@ -593,6 +594,27 @@ class SerialExecutor:
                 # CANCELLED: already accounted for by the worker.
                 item.cancel_requested = True
 
+    async def wait_for_cancelled_call(self, future: asyncio.Future) -> None:
+        """Wait only if the cancelled future still owns the worker.
+
+        The worker checks cancellation under this same lock before starting
+        work and clears _current only after the callable returns. Allocate a
+        completion signal only on the running cancellation path.
+        """
+        with self._cond:
+            item = self._current
+            if item is None or item.future is not future:
+                return
+            if item.cancel_waiter is None:
+                item.cancel_waiter = future.get_loop().create_future()
+            waiter = item.cancel_waiter
+        while not waiter.done():
+            try:
+                await asyncio.shield(waiter)
+            except asyncio.CancelledError:
+                # Repeated Task.cancel() must not release caller buffers early.
+                continue
+
     def _post_completion(self, item: _WorkItem) -> None:
         """Schedule delivery of an item's outcome on its originating loop."""
         loop = item.loop
@@ -625,6 +647,8 @@ class SerialExecutor:
         """Resolve the caller's future; runs on the future's event loop."""
         future = item.future
         try:
+            if item.cancel_waiter is not None:
+                item.cancel_waiter.set_result(None)
             if future is not None and not future.done():
                 # We are on the owning loop. Cancellation can no longer race
                 # with set_result/set_exception here, so skip scheduling a

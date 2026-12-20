@@ -64,6 +64,9 @@ Argument applicability across backends:
 Completion and matching:
 
 With Gloo, ``await`` returns once the blocking collective has completed.
+Cancellation skips queued work. Once the operation starts, cancellation waits
+for Gloo to release the buffers before raising ``CancelledError``. Consequently
+``asyncio.wait_for`` may exceed its timeout while waiting for peers.
 With NCCL, ``await`` returns once the operation has been enqueued on the
 selected stream; it is not a device synchronization, so synchronize the
 stream (or wait on an event) before reading results from the host.  Every
@@ -456,6 +459,7 @@ class RankActor(Actor):
         self._pg_options = pg_options
         self._timeout = timeout
         self._session: Optional[CollectiveSession] = None
+        self._initializing = False
         self._initialized = False
 
     @classmethod
@@ -521,11 +525,6 @@ class RankActor(Actor):
             )
 
     async def _initialize(self) -> None:
-        if self._initialized or self._session is not None:
-            raise RuntimeError(
-                f"RankActor at {getattr(self, 'address', '?')} is already "
-                f"initialized; call destroy_process_group() before initializing again"
-            )
         self._normalize_runtime_args()
 
         address = getattr(self, "address", None)
@@ -548,10 +547,8 @@ class RankActor(Actor):
             default_pg = await _to_thread(
                 session.create_default_group, pg_options=self._pg_options
             )
-            self._session = session
-            self._initialized = True
-            self.name_to_pg = defaultdict(dict)
-            self.name_to_pg[self._backend]["default"] = default_pg
+            groups: Dict[str, Dict[str, ProcessGroup]] = defaultdict(dict)
+            groups[self._backend]["default"] = default_pg
             if isinstance(address, str):
                 _register_rank_actor_generation(address)
             self._ensure_device_context()
@@ -570,14 +567,23 @@ class RankActor(Actor):
                         os.environ.pop(RANK_ADDRESS_ENV_KEY, None)
                     else:
                         os.environ[RANK_ADDRESS_ENV_KEY] = previous
-            self._session = None
-            self._initialized = False
-            self.name_to_pg = defaultdict(dict)
             raise
 
+        # Publish only the completed attempt. Rollback above owns only its
+        # local session and never clears a previously published group.
+        self._session = session
+        self.name_to_pg = groups
+        self._initialized = True
+
     async def __post_create__(self):
-        self.name_to_pg = defaultdict(dict)
-        await self._initialize()
+        await self.reinitialize(
+            self._rank,
+            self._world,
+            self._backend,
+            self._device_id,
+            self._pg_options,
+            self._timeout,
+        )
 
     async def __pre_destroy__(self):
         session = self._session
@@ -618,19 +624,27 @@ class RankActor(Actor):
         pg_options: Optional[ProcessGroup.Options] = None,
         timeout: Optional[float] = None,
     ):
-        """Re-initialize an actor that was fully torn down by destroy_process_group."""
+        """Initialize a new or fully torn down actor."""
+        # actor_ref can already find us while __post_create__ awaits the
+        # worker. Claim the attempt before changing any configuration.
+        if self._initializing:
+            raise RuntimeError(f"RankActor at {self.address} is already initializing")
         if self._initialized or self._session is not None:
             raise RuntimeError(
                 f"RankActor at {getattr(self, 'address', '?')} is already "
                 f"initialized; call destroy_process_group() before initializing again"
             )
-        self._rank = rank
-        self._world = world
-        self._backend = backend
-        self._device_id = device_id
-        self._pg_options = pg_options
-        self._timeout = timeout
-        await self._initialize()
+        self._initializing = True
+        try:
+            self._rank = rank
+            self._world = world
+            self._backend = backend
+            self._device_id = device_id
+            self._pg_options = pg_options
+            self._timeout = timeout
+            await self._initialize()
+        finally:
+            self._initializing = False
 
     def _finalize_full_teardown(self, session: CollectiveSession) -> None:
         """Clear actor state after ``session.close()`` fully succeeded."""
@@ -881,19 +895,14 @@ class RankActor(Actor):
     ) -> Any:
         """Run one Gloo collective on the group's ordered executor (T11).
 
-        ``pg.submit(method, ...)`` returns an asyncio.Future resolved on this
-        loop once the blocking native call returns on the dedicated worker
-        thread, so the actor event loop stays responsive.  The bound method together
-        with its arguments is kept alive by the work item until the native call
-        actually completes, even if the awaiting caller is cancelled (FIFO is
-        preserved and later items still run strictly after it).  Lightweight
-        fake PGs used by unit tests have no executor: fall back to a direct
-        synchronous call.
+        The worker preserves FIFO order and keeps the event loop responsive.
+        run_async defers cancellation until a running call releases its buffers.
+        Lightweight fake groups in unit tests have no worker.
         """
         method = getattr(pg, method_name)
-        submit = getattr(pg, "submit", None)
-        if callable(submit):
-            return await submit(method, *args, **kwargs)
+        run_async = getattr(pg, "run_async", None)
+        if callable(run_async):
+            return await run_async(method, *args, **kwargs)
         return method(*args, **kwargs)
 
     def _pg_for(self, op: str, pg_name: str) -> ProcessGroup:

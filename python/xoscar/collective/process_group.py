@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import contextlib
 import datetime
 import functools
@@ -645,7 +646,9 @@ class ProcessGroupGloo(ProcessGroup):
         """Queue ``fn(*args, **kwargs)`` on this group's ordered Gloo worker.
 
         Returns the ``asyncio.Future`` created by the executor; await it for
-        the result (or use :meth:`run_async`).  Callables execute on the
+        the result. Cancelling this raw future does not interrupt a running
+        call. Use :meth:`run_async` to wait for safe buffer reuse even on
+        cancellation. Callables execute on the
         dedicated worker thread in submission order, so the actor event loop
         stays responsive while Gloo blocks.  Raises ``RuntimeError`` after
         :meth:`close` and ``TypeError`` if ``fn`` is not callable.
@@ -690,11 +693,17 @@ class ProcessGroupGloo(ProcessGroup):
             await pg.run_async(transfer, tuple(pairs))
 
         Each call is validated as it runs. An exception stops the sequence
-        without rolling back earlier operations. Once started, cancelling
-        the await does not stop the worker. Keep buffers untouched until
-        the work has finished.
+        without rolling back earlier operations. Queued work can be cancelled
+        immediately. Once started, the worker must release the buffers before
+        this coroutine propagates cancellation.
         """
-        return await self.submit(fn, *args, **kwargs)
+        future = self.submit(fn, *args, **kwargs)
+        try:
+            return await future
+        except asyncio.CancelledError:
+            assert self._executor is not None
+            await self._executor.wait_for_cancelled_call(future)
+            raise
 
     # -- T08: lazily-owned Gloo workspace ----------------------------------
     def _get_workspace(self) -> Any:
@@ -903,7 +912,7 @@ class ProcessGroupGloo(ProcessGroup):
             rank=self.rank,
             world_size=self.world_size,
         )
-        tag = validate_tag(tag, op="allreduce", backend="gloo")
+        validated_tag: int = validate_tag(tag, op="allreduce", backend="gloo")
         if is_noop(send_buf, recv_buf):
             return
         gloo_type = TypeMappingGloo[send_buf.dtype.type]
@@ -915,7 +924,7 @@ class ProcessGroupGloo(ProcessGroup):
             gloo_type,
             ReduceOpMappingGloo[reduce_op],
             AllReduceAlgorithmMappingGloo[algorithm],
-            tag,
+            validated_tag,
         )
 
     @_gloo_op

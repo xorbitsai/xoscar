@@ -40,6 +40,7 @@ from ..common import (
 )
 from ..core import RankActor, destroy_process_group, init_process_group, new_group
 from ..process_group import ProcessGroup, ProcessGroupGloo, ProcessGroupNCCL
+from ..session import CollectiveSession
 from ._nccl_mock import free_tcp_port
 
 
@@ -479,6 +480,50 @@ async def test_lifecycle_env_absent_is_removed_after_full_destroy():
 # ---------------------------------------------------------------------------
 # init failure rollback & retry
 # ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_overlapping_init_preserves_first_session(monkeypatch):
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    create_group = CollectiveSession.create_default_group
+
+    def paused_create_group(self, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(20), "default group creation was not released"
+        return create_group(self, **kwargs)
+
+    monkeypatch.setattr(CollectiveSession, "create_default_group", paused_create_group)
+    opts = ProcessGroup.Options()
+    opts.master_ip = "127.0.0.1"
+    opts.master_port = free_tcp_port()
+    pool = await create_actor_pool("127.0.0.1", n_process=0)
+    async with pool:
+        address = pool.external_address
+
+        async def initialize():
+            await init_process_group(0, 1, address=address, pg_options=opts, timeout=10)
+
+        first = asyncio.create_task(initialize())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            second = asyncio.create_task(initialize())
+            done, _ = await asyncio.wait({second}, timeout=5)
+        finally:
+            release.set()
+            await first
+        try:
+            with pytest.raises(RuntimeError, match="already initializing"):
+                await second
+            assert second in done, "duplicate init waited for the first session"
+            assert os.environ[RANK_ADDRESS_ENV_KEY] == address
+            send = np.array([42], dtype=np.int32)
+            recv = np.zeros_like(send)
+            await allreduce_public(send, recv)
+            np.testing.assert_array_equal(recv, send)
+        finally:
+            await destroy_process_group(address=address)
+
+
 @pytest.mark.asyncio
 async def test_lifecycle_init_failure_missing_member_then_retry_same_port():
     port = free_tcp_port()

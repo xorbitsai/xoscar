@@ -138,8 +138,9 @@ class AsyncProbeWorker(Actor):
         recv = np.zeros(4, dtype=np.int32)
 
         async def call():
-            await allreduce_public(send, recv)
-            return int(recv[0])
+            output = np.zeros_like(recv)
+            await allreduce_public(send, output)
+            return int(output[0])
 
         async def wait_for(predicate, what):
             for _ in range(5000):
@@ -148,24 +149,21 @@ class AsyncProbeWorker(Actor):
                 await asyncio.sleep(0.002)
             raise AssertionError(f"timed out waiting for {what}")
 
-        first = asyncio.create_task(call())
+        # Submit directly so the RankActor lock stays available for the
+        # queued public call while the first operation is being cancelled.
+        first = asyncio.create_task(pg.run_async(pg.allreduce, send, recv))
         await wait_for(
             lambda: pg._executor is not None
             and pg._executor.stats()["states"]["running"] == 1,
             "first native call to start",
         )
-        # Cancel while the native call is RUNNING: the call continues in the
-        # worker thread, the future is cancelled, the actor lock is released.
         first.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await first
         ex = pg._executor
         await wait_for(
             lambda: ex.stats()["running_cancelled"] == 1, "running cancel count"
         )
 
-        # The next public call is submitted behind the still-running item and
-        # queues on the executor (actor lock was released by the cancel).
+        assert not first.done()
         second = asyncio.create_task(call())
         await wait_for(
             lambda: ex.stats()["states"]["queued"] == 1, "second call to queue"
@@ -183,6 +181,9 @@ class AsyncProbeWorker(Actor):
         # strictly after it; it is matched by rank 1's second collective.
         third = asyncio.create_task(call())
         await wait_for(lambda: ex.stats()["states"]["queued"] == 1, "third queued")
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert recv.tolist() == [3] * 4
         value = await asyncio.wait_for(third, timeout=20.0)
         await wait_for(lambda: ex.pending_count == 0, "executor to drain")
         stats = ex.stats()
@@ -211,22 +212,19 @@ class AsyncProbeWorker(Actor):
         else:
             timed_out = False
         waited = time.perf_counter() - t0
-        # IMPORTANT: the cancelled native call is still running and owns
-        # ``send``/``recv`` (Gloo writes partial results into recv while it
-        # runs).  A caller must not reuse those buffers until the group has
-        # drained; use fresh buffers for the follow-up call.
-        send2 = np.full(4, 1, dtype=np.int32)
-        recv2 = np.zeros(4, dtype=np.int32)
-        # Queues behind the cancelled-but-still-running native call and runs
-        # after it; matched by rank 1's second collective.
-        await allreduce_public(send2, recv2)
+        # wait_for must wait for native completion before raising. Reuse
+        # both buffers immediately, with a different input for the next call.
+        cancelled_recv = recv.tolist()
+        send.fill(5)
+        recv.fill(777)
+        await allreduce_public(send, recv)
         ex = pg._executor
         return {
             "timed_out": timed_out,
             "waited": waited,
-            "value": int(recv2[0]),
+            "value": int(recv[0]),
             "stats": ex.stats() if ex is not None else None,
-            "cancelled_recv": recv.tolist(),
+            "cancelled_recv": cancelled_recv,
         }
 
     async def timeout_follower(self, delay=0.7):
@@ -376,10 +374,17 @@ class AsyncProbeWorker(Actor):
             raise AssertionError("collective never started on the executor")
         ex = pg._executor
         task.cancel()
+        await asyncio.sleep(0)  # Let the first cancellation reach the worker wait.
+        assert not task.done(), "the first cancellation released the buffers early"
+        task.cancel()
+        t0 = time.perf_counter()
+        destroy = asyncio.create_task(destroy_process_group(address=self.address))
         with pytest.raises(asyncio.CancelledError):
             await task
-        t0 = time.perf_counter()
-        destroyed = await destroy_process_group(address=self.address)
+        send.fill(555)
+        recv.fill(777)
+        destroyed = await destroy
+        assert recv.tolist() == [777] * 4
         elapsed = time.perf_counter() - t0
         return {
             "destroyed": destroyed,
@@ -601,12 +606,10 @@ async def test_public_wait_for_timeout_cancels_running_call_and_recovers():
             w0.timeout_leader(0.2), w1.timeout_follower(0.7)
         )
         assert leader["timed_out"] is True
-        assert 0.15 <= leader["waited"] < 0.6, leader["waited"]
-        assert leader["value"] == 3
-        # The cancelled-but-running native call still ran to completion and
-        # wrote its result into its (not-yet-reused) recv buffer.
+        assert leader["waited"] >= 0.15
+        assert leader["value"] == 7
         assert leader["cancelled_recv"] == [3, 3, 3, 3]
-        assert follower == {"first": 3, "second": 3}
+        assert follower == {"first": 3, "second": 7}
         stats = leader["stats"]
         assert stats["running_cancelled"] == 1
         assert stats["completed"] == 1
