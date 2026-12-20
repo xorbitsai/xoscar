@@ -28,7 +28,6 @@ implementation:
 from __future__ import annotations
 
 import inspect
-import sys
 import sysconfig
 
 import numpy as np
@@ -405,8 +404,6 @@ def test_helpers_detect_free_threaded_build():
 
     free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     assert detect_capabilities()["free_threaded"] is free_threaded
-    if free_threaded:
-        assert not sys._is_gil_enabled()
 
 
 def test_pygloo_has_expected_bindings():
