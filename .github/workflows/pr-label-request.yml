@@ -1,0 +1,14 @@
+name: Request PR labeling
+run-name: Label PR ${{ github.event.number || 'unknown' }}
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, closed, synchronize]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Requesting label and milestone policy"

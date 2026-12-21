@@ -1,0 +1,109 @@
+name: Apply PR label and milestone policy
+
+on:
+  workflow_run:
+    workflows: [Request PR labeling]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Manual recovery for default branch only with one PR number.
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  resolve:
+    if: >-
+      github.repository == 'xorbitsai/xoscar' &&
+      (
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.path == '.github/workflows/pr-label-request.yml' &&
+          github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name == 'workflow_dispatch' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      number: ${{ steps.resolve.outputs.number }}
+    steps:
+      - name: Verify manual default branch before download
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$DEFAULT_BRANCH" ]; then
+            printf '%s\n' 'Default branch is empty.' >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            printf '%s\n' 'Manual recovery must run on the repository default branch.' >&2
+            exit 1
+          fi
+      # For workflow_run and workflow_dispatch, the download SHA points to the repository default branch.
+      - name: Fetch resolver from the trusted workflow revision
+        run: |
+          curl --fail --silent --show-error --retry 3 \
+            "https://raw.githubusercontent.com/xorbitsai/xoscar/$GITHUB_SHA/.github/scripts/resolve_pr.py" \
+            -o resolve_pr.py
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 resolve_pr.py
+
+  apply:
+    needs: resolve
+    if: needs.resolve.outputs.number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    concurrency:
+      group: label-policy-${{ github.repository }}-item-${{ needs.resolve.outputs.number }}
+      cancel-in-progress: false
+    steps:
+      # The shared workflow expects a PR/issue payload. Use its script's
+      # single-item CLI instead, pinned to the reviewed org revision.
+      - name: Fetch shared policy
+        run: |
+          curl --fail --silent --show-error --retry 3 \
+            https://raw.githubusercontent.com/xorbitsai/.github/a870a70ef7401fb45bfad7fb27abcaf24859bdef/scripts/label_milestone_policy.py \
+            -o label_milestone_policy.py
+      - name: Apply policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve.outputs.number }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            python3 - <<'PY'
+          import os, re, json
+          from types import SimpleNamespace
+          import label_milestone_policy as policy
+
+          number = int(os.environ["PR_NUMBER"])
+
+          class Gh(policy.GitHub):
+              def get_all(self, path):
+                  m = re.fullmatch(r"/issues\?milestone=(\d+)&state=open", path)
+                  if m:
+                      issue = self.get(f"/issues/{number}") or {}
+                      ok = issue.get("state") == "open" and (issue.get("milestone") or {}).get("number") == int(m.group(1))
+                      return [issue] if ok else []
+                  return super().get_all(path)
+
+              def write(self, method, path, data=None):
+                  if not re.fullmatch(rf"/issues/{number}(?:/labels(?:/[a-z]+)?)?", path):
+                      raise ValueError(f"refusing write to {path}")
+                  return super().write(method, path, data)
+
+          gh = Gh(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"], dry_run=False)
+          print(json.dumps(policy.run_item(gh, number, SimpleNamespace(skip_removal_on_issues=False, attach_milestone=True))))
+          PY
+          else
+            python3 label_milestone_policy.py --numbers "$PR_NUMBER"
+          fi
