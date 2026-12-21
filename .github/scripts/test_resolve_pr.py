@@ -49,11 +49,39 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(self.lookup([self.pr]), 42)
 
     def test_same_repository(self) -> None:
+        self.pr["state"] = "open"
         self.run_data["head_repository"] = {"id": 1, "owner": {"login": "org"}}
         self.run_data["pull_requests"] = [{"number": 42}]
         self.pr["head"]["repo"] = {"id": 1}
         self.assertEqual(self.lookup([self.pr]), 42)
         self.run_data["pull_requests"] = [{"number": 43}]
+        self.assertIsNone(self.lookup([self.pr]))
+
+    def test_workflow_pull_request_types_include_synchronize(self) -> None:
+        from pathlib import Path
+
+        text = (
+            Path(__file__).resolve().parents[1] / "workflows/pr-label-request.yml"
+        ).read_text()
+        self.assertRegex(
+            text,
+            r"(?m)^[ \t]*pull_request:[ \t]*\r?\n[ \t]*types:[ \t]*\[[^\]]*\bsynchronize\b",
+        )
+
+    def test_lookup_requires_matching_head_sha(self) -> None:
+        self.pr["head"]["sha"] = "b" * 40
+        self.assertIsNone(self.lookup([self.pr]))
+        self.run_data["head_sha"] = "b" * 40
+        self.assertEqual(42, self.lookup([self.pr]))
+
+    def test_lookup_null_associations_and_closed_mismatch_title(self) -> None:
+        self.run_data["pull_requests"] = [None]
+        self.assertEqual(42, self.lookup([self.pr]))
+        self.run_data["pull_requests"] = [None, {"number": 43}]
+        self.assertEqual(42, self.lookup([self.pr]))
+        self.run_data.pop("display_title")
+        self.assertIsNone(self.lookup([self.pr]))
+        self.run_data["display_title"] = "Label PR unknown"
         self.assertIsNone(self.lookup([self.pr]))
 
     def test_same_sha_requires_unique_source(self) -> None:

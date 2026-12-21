@@ -29,7 +29,7 @@ def resolve(run: dict, repo: str, repo_id: int) -> int | None:
         )
     )
     matches = [
-        pr["number"]
+        pr
         for page in pages
         for pr in page
         if pr["base"]["repo"]["id"] == repo_id
@@ -40,16 +40,21 @@ def resolve(run: dict, repo: str, repo_id: int) -> int | None:
     if len(matches) != 1:
         return None
 
-    number = matches[0]
+    pr = matches[0]
+    number = pr.get("number")
     if type(number) is not int or number <= 0:
-        return None
-    linked = run.get("pull_requests") or []
-    if linked and not any(pr["number"] == number for pr in linked):
         return None
     # A PR can change the notification's run name. It may veto a stale
     # match but must never select the target or disambiguate candidates.
-    if run.get("display_title") not in (None, f"Label PR {number}", "Label PR unknown"):
+    title = run.get("display_title")
+    if title not in (None, "Label PR unknown", f"Label PR {number}"):
         return None
+    associations = [p for p in (run.get("pull_requests") or []) if p]
+    if associations and not any(p.get("number") == number for p in associations):
+        # A unique match with an exact run title must not be vetoed by
+        # unrelated open PR associations. Skip any other inconsistency.
+        if not (pr.get("state") == "closed" and title == f"Label PR {number}"):
+            return None
     return number
 
 
