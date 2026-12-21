@@ -3,8 +3,6 @@ name: Label and milestone policy
 on:
   issues:
     types: [opened, edited, reopened, closed]
-  pull_request_target: # base-branch context only; this workflow never checks out PR code
-    types: [opened, edited, reopened, closed]
   milestone:
     types: [closed]
 

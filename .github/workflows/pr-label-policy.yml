@@ -1,0 +1,55 @@
+name: Apply PR label and milestone policy
+
+on:
+  workflow_run:
+    workflows: [Request PR labeling]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  resolve:
+    if: >-
+      github.repository == 'xorbitsai/xoscar' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/pr-label-request.yml' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      number: ${{ steps.resolve.outputs.number }}
+    steps:
+      # For workflow_run, GITHUB_SHA is on the default branch, never the PR head.
+      - name: Fetch resolver from the trusted workflow revision
+        run: |
+          curl --fail --silent --show-error --retry 3 \
+            "https://raw.githubusercontent.com/xorbitsai/xoscar/$GITHUB_SHA/.github/scripts/resolve_pr.py" \
+            -o resolve_pr.py
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 resolve_pr.py
+
+  apply:
+    needs: resolve
+    if: needs.resolve.outputs.number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    concurrency:
+      group: label-policy-${{ github.repository }}-item-${{ needs.resolve.outputs.number }}
+      cancel-in-progress: false
+    steps:
+      # The shared workflow expects a PR/issue payload. Use its script's
+      # single-item CLI instead, pinned to the reviewed org revision.
+      - name: Fetch shared policy
+        run: |
+          curl --fail --silent --show-error --retry 3 \
+            https://raw.githubusercontent.com/xorbitsai/.github/a870a70ef7401fb45bfad7fb27abcaf24859bdef/scripts/label_milestone_policy.py \
+            -o label_milestone_policy.py
+      - name: Apply policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve.outputs.number }}
+        run: python3 label_milestone_policy.py --numbers "$PR_NUMBER"
