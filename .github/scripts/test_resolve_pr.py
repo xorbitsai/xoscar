@@ -3,16 +3,19 @@
 import json
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from resolve_pr import resolve
+import yaml
+
+from resolve_pr import resolve, resolve_manual
 
 
 class ResolveTests(unittest.TestCase):
     def setUp(self) -> None:
         self.run_data: dict = {
             "repository": {"id": 1},
-            "head_repository": {"id": 2, "owner": {"login": "fork"}},
+            "head_repository": {"id": 2, "full_name": "fork/repo"},
             "head_branch": "feature/a&b",
             "head_sha": "a" * 40,
             "pull_requests": [],
@@ -48,25 +51,104 @@ class ResolveTests(unittest.TestCase):
         del self.run_data["display_title"]
         self.assertEqual(self.lookup([self.pr]), 42)
 
+    def test_nullable_owner(self) -> None:
+        self.run_data["head_repository"]["owner"] = None
+        self.assertEqual(self.lookup([self.pr]), 42)
+        self.assertIn("head=fork%3A", self.api.call_args.args[0][-1])
+
+    def test_invalid_full_name_skipped(self) -> None:
+        self.run_data["head_repository"]["full_name"] = "fork"
+        self.assertIsNone(self.lookup([self.pr]))
+        self.api.assert_not_called()
+
     def test_same_repository(self) -> None:
         self.pr["state"] = "open"
-        self.run_data["head_repository"] = {"id": 1, "owner": {"login": "org"}}
+        self.run_data["head_repository"] = {"id": 1, "full_name": "org/repo"}
         self.run_data["pull_requests"] = [{"number": 42}]
         self.pr["head"]["repo"] = {"id": 1}
         self.assertEqual(self.lookup([self.pr]), 42)
         self.run_data["pull_requests"] = [{"number": 43}]
         self.assertIsNone(self.lookup([self.pr]))
 
-    def test_workflow_pull_request_types_include_synchronize(self) -> None:
-        from pathlib import Path
-
-        text = (
-            Path(__file__).resolve().parents[1] / "workflows/pr-label-request.yml"
-        ).read_text()
-        self.assertRegex(
-            text,
-            r"(?m)^[ \t]*pull_request:[ \t]*\r?\n[ \t]*types:[ \t]*\[[^\]]*\bsynchronize\b",
+    def test_pull_request_types(self) -> None:
+        path = Path(__file__).resolve().parents[1] / "workflows/pr-label-request.yml"
+        with path.open() as fh:
+            data = yaml.load(fh, Loader=yaml.BaseLoader)
+        self.assertCountEqual(
+            data["on"]["pull_request"]["types"],
+            ["opened", "edited", "reopened", "closed", "synchronize"],
         )
+
+    def test_manual_valid(self) -> None:
+        body = {
+            "number": 123,
+            "base": {"repo": {"id": 42, "full_name": "xorbitsai/xoscar"}},
+        }
+        self.api.return_value = json.dumps(body).encode()
+        self.assertEqual(resolve_manual("123", "xorbitsai/xoscar", 42), 123)
+        self.assertEqual(
+            self.api.call_args.args[0],
+            ["gh", "api", "repos/xorbitsai/xoscar/pulls/123"],
+        )
+
+    def test_manual_bad_input(self) -> None:
+        for raw in (
+            None,
+            123,
+            "",
+            "0",
+            "01",
+            " 1",
+            "1 2",
+            "1-2",
+            "1,2",
+            "1\n",
+            "1" * 11,
+            "１２３",
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                resolve_manual(raw, "xorbitsai/xoscar", 42)
+        self.api.assert_not_called()
+
+    def test_manual_rejects_bad_api(self) -> None:
+        cases = [
+            ("issue", {"number": 123}),
+            (
+                "cross",
+                {
+                    "number": 123,
+                    "base": {"repo": {"id": 999, "full_name": "xorbitsai/xoscar"}},
+                },
+            ),
+            (
+                "wrong",
+                {
+                    "number": 124,
+                    "base": {"repo": {"id": 42, "full_name": "xorbitsai/xoscar"}},
+                },
+            ),
+            (
+                "wrong full_name",
+                {
+                    "number": 123,
+                    "base": {"repo": {"id": 42, "full_name": "other/repo"}},
+                },
+            ),
+            (
+                "string number",
+                {
+                    "number": "123",
+                    "base": {"repo": {"id": 42, "full_name": "xorbitsai/xoscar"}},
+                },
+            ),
+        ]
+        for label, body in cases:
+            with self.subTest(label=label), self.assertRaises(RuntimeError):
+                self.api.return_value = json.dumps(body)
+                resolve_manual("123", "xorbitsai/xoscar", 42)
+        self.api.side_effect = subprocess.CalledProcessError(1, ["gh", "api"])
+        with self.assertRaises(RuntimeError):
+            resolve_manual("123", "xorbitsai/xoscar", 42)
 
     def test_lookup_requires_matching_head_sha(self) -> None:
         self.pr["head"]["sha"] = "b" * 40
