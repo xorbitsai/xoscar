@@ -78,4 +78,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve.outputs.number }}
-        run: python3 label_milestone_policy.py --numbers "$PR_NUMBER"
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            python3 - <<'PY'
+          import os, re, json
+          from types import SimpleNamespace
+          import label_milestone_policy as policy
+
+          number = int(os.environ["PR_NUMBER"])
+
+          class Gh(policy.GitHub):
+              def get_all(self, path):
+                  m = re.fullmatch(r"/issues\?milestone=(\d+)&state=open", path)
+                  if m:
+                      issue = self.get(f"/issues/{number}") or {}
+                      ok = issue.get("state") == "open" and (issue.get("milestone") or {}).get("number") == int(m.group(1))
+                      return [issue] if ok else []
+                  return super().get_all(path)
+
+              def write(self, method, path, data=None):
+                  if not re.fullmatch(rf"/issues/{number}(?:/labels(?:/[a-z]+)?)?", path):
+                      raise ValueError(f"refusing write to {path}")
+                  return super().write(method, path, data)
+
+          gh = Gh(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"], dry_run=False)
+          print(json.dumps(policy.run_item(gh, number, SimpleNamespace(skip_removal_on_issues=False, attach_milestone=True))))
+          PY
+          else
+            python3 label_milestone_policy.py --numbers "$PR_NUMBER"
+          fi
