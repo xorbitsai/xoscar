@@ -279,8 +279,7 @@ async def copy_to(
         are written concurrently, so a failed or timed-out transfer may leave
         a partially written destination; file objects are append-written
         serially and a failed file transfer must not be retried blindly.
-        ``asyncio.TimeoutError`` is raised when the deadline is exceeded
-        (note that this is not the builtin ``TimeoutError`` on Python 3.10).
+        ``TimeoutError`` is raised when the deadline is exceeded.
         The deadline is currently not enforced for UCX and NIXL channels, and
         a single blocking file read cannot be preempted (the deadline is
         checked between blocks).
@@ -465,8 +464,7 @@ class AsyncActorMixin:
 
         async def _async_wrapper(_gen):
             try:
-                # anext is only available for Python >= 3.10
-                return await _gen.__anext__()  # noqa: F821
+                return await anext(_gen)
             except StopAsyncIteration:
                 return stop
 

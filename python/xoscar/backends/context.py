@@ -290,7 +290,7 @@ class IndigenActorContext(BaseActorContext):
         if timeout is not None and timeout > 0:
             # ``asyncio.wait`` is used instead of ``asyncio.wait_for`` on
             # purpose: it creates no extra inner task and is not affected by
-            # the ``wait_for`` cancellation race on Python 3.10/3.11
+            # the ``wait_for`` cancellation race on Python 3.11
             # (gh-86296). The future itself must survive the timeout so the
             # caller can decide to abandon the outcome.
             try:
@@ -649,7 +649,7 @@ class IndigenActorContext(BaseActorContext):
 
         ``asyncio.wait`` is used instead of ``asyncio.wait_for`` on purpose:
         it does not create an extra inner task and it is not affected by the
-        ``wait_for`` cancellation race on Python 3.10/3.11 (gh-86296). The
+        ``wait_for`` cancellation race on Python 3.11 (gh-86296). The
         in-flight step is always cancelled and consumed when the deadline
         expires or the caller itself is cancelled.
         """

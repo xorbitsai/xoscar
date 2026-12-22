@@ -12,7 +12,7 @@ repos:
       - id: trailing-whitespace
         files: python/xoscar
   - repo: https://github.com/PyCQA/flake8
-    rev: 6.0.0
+    rev: 7.5.0
     hooks:
       - id: flake8
         args: [--config, python/setup.cfg]

@@ -15,162 +15,39 @@ concurrency:
 
 jobs:
   build_wheels:
-    name: Build wheels on ${{ matrix.os }} for ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
+    name: Build wheels for Python ${{ matrix.python.version }} on ${{ matrix.platform.id }}
+    runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Linux x86_64
-          - os: ubuntu-latest
-            arch: auto
-            platform-id: manylinux_x86_64
-            python: 314
-            requires-python: ">=3.14,<3.15"
-          - os: ubuntu-latest
-            arch: auto
-            platform-id: manylinux_x86_64
-            python: 310
-            requires-python: ">=3.10,<3.11"
-          - os: ubuntu-latest
-            arch: auto
-            platform-id: manylinux_x86_64
-            python: 311
-            requires-python: ">=3.11,<3.12"
-          - os: ubuntu-latest
-            arch: auto
-            platform-id: manylinux_x86_64
-            python: 312
-            requires-python: ">=3.12,<3.13"
-          - os: ubuntu-latest
-            arch: auto
-            platform-id: manylinux_x86_64
-            python: 313
-            requires-python: ">=3.13,<3.14"
-
-          # Linux aarch64
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-            platform-id: manylinux_aarch64
-            python: 314
-            requires-python: ">=3.14,<3.15"
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-            platform-id: manylinux_aarch64
-            python: 310
-            requires-python: ">=3.10,<3.11"
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-            platform-id: manylinux_aarch64
-            python: 311
-            requires-python: ">=3.11,<3.12"
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-            platform-id: manylinux_aarch64
-            python: 312
-            requires-python: ">=3.12,<3.13"
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-            platform-id: manylinux_aarch64
-            python: 313
-            requires-python: ">=3.13,<3.14"
-
-          # macOS x86_64
-          - os: macos-15-intel
-            arch: x86_64
-            platform-id: macosx_x86_64
-            python: 314
-            requires-python: ">=3.14,<3.15"
-          - os: macos-15-intel
-            arch: x86_64
-            platform-id: macosx_x86_64
-            python: 310
-            requires-python: ">=3.10,<3.11"
-          - os: macos-15-intel
-            arch: x86_64
-            platform-id: macosx_x86_64
-            python: 311
-            requires-python: ">=3.11,<3.12"
-          - os: macos-15-intel
-            arch: x86_64
-            platform-id: macosx_x86_64
-            python: 312
-            requires-python: ">=3.12,<3.13"
-          - os: macos-15-intel
-            arch: x86_64
-            platform-id: macosx_x86_64
-            python: 313
-            requires-python: ">=3.13,<3.14"
-
-          # macOS arm64
-          - os: macos-latest
-            arch: arm64
-            platform-id: macosx_arm64
-            python: 314
-            requires-python: ">=3.14,<3.15"
-          - os: macos-latest
-            arch: arm64
-            platform-id: macosx_arm64
-            python: 310
-            requires-python: ">=3.10,<3.11"
-          - os: macos-latest
-            arch: arm64
-            platform-id: macosx_arm64
-            python: 311
-            requires-python: ">=3.11,<3.12"
-          - os: macos-latest
-            arch: arm64
-            platform-id: macosx_arm64
-            python: 312
-            requires-python: ">=3.12,<3.13"
-          - os: macos-latest
-            arch: arm64
-            platform-id: macosx_arm64
-            python: 313
-            requires-python: ">=3.13,<3.14"
-
-          # Windows AMD64
-          - os: windows-latest
-            arch: auto
-            platform-id: win_amd64
-            python: 314
-            requires-python: ">=3.14,<3.15"
-          - os: windows-latest
-            arch: auto
-            platform-id: win_amd64
-            python: 310
-            requires-python: ">=3.10,<3.11"
-          - os: windows-latest
-            arch: auto
-            platform-id: win_amd64
-            python: 311
-            requires-python: ">=3.11,<3.12"
-          - os: windows-latest
-            arch: auto
-            platform-id: win_amd64
-            python: 312
-            requires-python: ">=3.12,<3.13"
-          - os: windows-latest
-            arch: auto
-            platform-id: win_amd64
-            python: 313
-            requires-python: ">=3.13,<3.14"
+        platform:
+          - { os: ubuntu-latest, arch: auto, id: manylinux_x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64, id: manylinux_aarch64 }
+          - { os: macos-15-intel, arch: x86_64, id: macosx_x86_64 }
+          - { os: macos-latest, arch: arm64, id: macosx_arm64 }
+          - { os: windows-latest, arch: auto, id: win_amd64 }
+        python:
+          - { version: "3.11", tag: 311 }
+          - { version: "3.12", tag: 312 }
+          - { version: "3.13", tag: 313 }
+          - { version: "3.14", tag: 314 }
+          - { version: "3.15", tag: 315 }
 
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           submodules: recursive
-      
+
       - name: Add msbuild to PATH
-        if: ${{ matrix.os == 'windows-latest'}}
+        if: runner.os == 'Windows'
         uses: microsoft/setup-msbuild@v1.3.1
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v3.3.1
+        uses: pypa/cibuildwheel@v4.4.0
         env:
-          CIBW_ARCHS: ${{ matrix.arch }}
-          CIBW_PROJECT_REQUIRES_PYTHON: ${{ matrix.requires-python }}
+          CIBW_ARCHS: ${{ matrix.platform.arch }}
+          CIBW_PROJECT_REQUIRES_PYTHON: "==${{ matrix.python.version }}.*"
           CIBW_BEFORE_BUILD_MACOS: pip install -r CI/requirements-wheel.txt
           CIBW_BEFORE_BUILD_WINDOWS: pip install -r CI/requirements-wheel.txt
           CIBW_TEST_COMMAND: cd {project}/CI && pytest test_functionality.py test_free_threading.py --capture=no
@@ -182,7 +59,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wheel-${{ matrix.python }}-${{ matrix.platform-id }}
+          name: wheel-${{ matrix.python.tag }}-${{ matrix.platform.id }}
           path: wheelhouse/*.whl
 
   build_sdist:

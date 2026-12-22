@@ -44,6 +44,11 @@ units and accelerators.
 
 ## Where to get it
 
+Xoscar supports CPython 3.11 through 3.15. Free-threaded builds of Python
+3.14 and 3.15 are experimental. See the
+[installation guide](https://github.com/xorbitsai/xoscar/blob/main/doc/source/getting_started/installation.rst)
+for dependency requirements.
+
 ### PyPI
 Binary installers for the latest released version are available at the [Python
 Package Index (PyPI)](https://pypi.org/project/xoscar).

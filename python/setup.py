@@ -100,8 +100,7 @@ if os.environ.get("CYTHON_TRACE"):
 # see also:
 # - https://github.com/cython/cython/issues/4500
 # - https://github.com/scoder/cython/commit/37f270155dbb5907435a1e83fdc90e403d776af5
-if sys.version_info >= (3, 11):
-    define_macros.append(("CYTHON_FAST_THREAD_STATE", "0"))
+define_macros.append(("CYTHON_FAST_THREAD_STATE", "0"))
 
 cy_extension_kw = {
     'define_macros': define_macros,
@@ -299,7 +298,6 @@ class CMakeBuild(build_ext):
                 self.compiler = _compiler
 
     def build_Cmake(self, ext: XoscarCmakeExtension) -> None:
-        # Must be in this form due to bug in .resolve() only fixed in Python 3.10+
         ext_fullpath = Path.cwd() / self.get_ext_fullpath(ext.name)
         extdir = ext_fullpath.parent.resolve()
         build_temp = Path(self.build_temp) / ext.name

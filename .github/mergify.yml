@@ -8,19 +8,22 @@ pull_request_rules:
   - name: Automatic merge
     conditions:
       - "#approved-reviews-by>=2"
-      - check-success=lint (ubuntu-latest, 3.10)
-      - check-success=build_test_job (ubuntu-latest, 3.10, xoscar)
+      - check-success=lint (ubuntu-latest, 3.11)
       - check-success=build_test_job (ubuntu-latest, 3.11, xoscar)
       - check-success=build_test_job (ubuntu-latest, 3.12, xoscar)
       - check-success=build_test_job (ubuntu-latest, 3.13, xoscar)
       - check-success=build_test_job (ubuntu-latest, 3.14, xoscar)
-      - check-success=build_test_job (macos-latest, 3.10, xoscar)
-      - check-success=build_test_job (macos-latest, 3.14, xoscar)
-      - check-success=build_test_job (windows-latest, 3.10, xoscar)
-      - check-success=build_test_job (windows-latest, 3.14, xoscar)
+      - check-success=build_test_job (ubuntu-latest, 3.15, xoscar)
+      - check-success=build_test_job (macos-latest, 3.11, xoscar)
+      - check-success=build_test_job (macos-latest, 3.15, xoscar)
+      - check-success=build_test_job (windows-latest, 3.11, xoscar)
+      - check-success=build_test_job (windows-latest, 3.15, xoscar)
       - check-success=Free-threaded Python 3.14 (ubuntu-latest)
       - check-success=Free-threaded Python 3.14 (macos-latest)
       - check-success=Free-threaded Python 3.14 (windows-latest)
+      - check-success=Free-threaded Python 3.15 (ubuntu-latest)
+      - check-success=Free-threaded Python 3.15 (macos-latest)
+      - check-success=Free-threaded Python 3.15 (windows-latest)
       - check-success=codecov/project
       # - check-success=docs/readthedocs.org:xoscar
       - base=main

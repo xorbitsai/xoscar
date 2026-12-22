@@ -1675,7 +1675,7 @@ class ProcessGroupNCCL(ProcessGroup):
             if end_exc is not None:
                 reason += f"; groupEnd also failed: {end_exc!r}"
                 try:
-                    body_exc.add_note(  # type: ignore[attr-defined]
+                    body_exc.add_note(
                         f"{op}: NCCL groupEnd also failed after an enqueue error: "
                         f"{type(end_exc).__name__}: {end_exc}"
                     )
