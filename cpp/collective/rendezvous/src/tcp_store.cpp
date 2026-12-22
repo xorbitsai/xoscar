@@ -2151,7 +2151,8 @@ void TCPStore::doWait(std::vector<std::string> keys,
     };
 
     while (true) {
-        if (hasDeadline && Clock::now() >= deadline) {
+        const auto pollStart = Clock::now();
+        if (hasDeadline && pollStart >= deadline) {
             if (waitStyle) {
                 throwWaitTimeout();
             }
@@ -2161,17 +2162,9 @@ void TCPStore::doWait(std::vector<std::string> keys,
             throw std::runtime_error(deadlineExceededMessage(rpc, budgetMs));
         }
 
-        std::chrono::milliseconds slice = kCheckSlice;
-        if (hasDeadline) {
-            const auto remaining
-                = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - Clock::now());
-            if (remaining < slice) {
-                slice = std::chrono::milliseconds(
-                    remaining.count() > 0 ? remaining.count() : 1);
-            }
-        }
-        Clock::time_point sliceDeadline = Clock::now() + slice;
+        // Rounding the last slice down to milliseconds can leave a fraction
+        // of a millisecond for a spurious reconnect before the wait expires.
+        Clock::time_point sliceDeadline = pollStart + kCheckSlice;
         if (hasDeadline && sliceDeadline > deadline) {
             sliceDeadline = deadline;
         }

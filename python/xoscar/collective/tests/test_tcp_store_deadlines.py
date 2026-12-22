@@ -77,6 +77,7 @@ class _FakeCheckServer:
         self.port = self.listener.getsockname()[1]
         self.check_started = threading.Event()
         self.release_check = threading.Event()
+        self.gated_replies: list[threading.Event] = []
         self.stop = threading.Event()
         self.conns = []
         self.threads = []
@@ -160,9 +161,15 @@ class _FakeCheckServer:
                     if not complete:
                         break
                     if keys == [b"/gated"]:
+                        attempted = threading.Event()
+                        self.gated_replies.append(attempted)
                         self.check_started.set()
                         self.release_check.wait(3.0)
-                        conn.sendall(b"\x00")  # READY
+                        try:
+                            conn.sendall(b"\x00")  # READY
+                        finally:
+                            # The client may have already closed this socket.
+                            attempted.set()
                     else:
                         conn.sendall(b"\x01")  # NOT_READY
                 elif query[0] == 0:  # SET
@@ -187,6 +194,11 @@ class _FakeCheckServer:
                     break
         except OSError:
             pass
+
+    def release_and_wait_for_replies(self):
+        self.release_check.set()
+        for attempted in self.gated_replies.copy():
+            assert attempted.wait(3.0), "server never attempted the late READY"
 
     def close(self):
         self.stop.set()
@@ -473,10 +485,8 @@ def _gated_store(server, timeout=5.0):
 
 
 def test_gated_wait_is_bounded_and_never_returns_late_success():
-    """A live-but-stalled peer must not hold wait(0.05) past its deadline: the
-    gated CHECK response is released only after 0.6 s, yet the wait has to
-    finish near 0.05 s with a "timed out" error. The dirty connection is reset,
-    so releasing the late READY can never be misread as a later success."""
+    """A stalled CHECK must time out at 50 ms. Its late READY must never be
+    consumed by a later call on the reconnected store."""
     server = _FakeCheckServer()
     store = None
     try:
@@ -508,15 +518,15 @@ def test_gated_wait_is_bounded_and_never_returns_late_success():
         )
         kind, message, elapsed = result["out"]
         assert kind == "RuntimeError", result["out"]
-        assert "timed out" in message.lower(), message
-        assert "50" in message, message
+        assert "wait timed out after 50 ms" in message.lower(), message
         assert 0.03 <= elapsed < 0.4, elapsed
 
         # Release the late CHECK response on the old (closed) connection. It
         # must not be consumed by later calls: the wait reset/reconnected the
         # store, so a clean existence query sees the real state.
-        server.release_check.set()
-        time.sleep(0.05)
+        server.release_and_wait_for_replies()
+        # The entire budget fits in one 100 ms slice. No retry is due.
+        assert len(server.gated_replies) == 1
         assert store.check(["missing"], timeout_ms=500) is False
         assert store.check(["gated"], timeout_ms=500) is True
         t0 = time.monotonic()
@@ -530,9 +540,7 @@ def test_gated_wait_is_bounded_and_never_returns_late_success():
 
 
 def test_gated_wait_retries_check_slices_until_overall_deadline():
-    """With timeout=0.25 s and a 0.6 s stalled CHECK, the first 100 ms slice
-    expires, the connection is reset/reconnected and polling continues; the
-    wait still ends at the overall deadline (not early, not past it)."""
+    """A 250 ms wait retries stalled 100 ms CHECKs until its overall deadline."""
     server = _FakeCheckServer()
     store = None
     try:
@@ -560,8 +568,7 @@ def test_gated_wait_retries_check_slices_until_overall_deadline():
         assert kind == "RuntimeError" and "timed out" in message.lower(), result["out"]
         assert 0.2 <= elapsed < 0.6, elapsed
         # A fresh connection was re-established; the late response is not here.
-        server.release_check.set()
-        time.sleep(0.05)
+        server.release_and_wait_for_replies()
         assert store.check(["missing"], timeout_ms=500) is False
     finally:
         server.release_check.set()
@@ -611,8 +618,7 @@ def test_check_with_explicit_timeout_is_bounded_and_resets_connection():
 
         # The connection was dirty; after releasing the late READY a later
         # check must fail on the unusable connection, never return that READY.
-        server.release_check.set()
-        time.sleep(0.05)
+        server.release_and_wait_for_replies()
         with pytest.raises(RuntimeError) as excinfo:
             store.check(["gated"], timeout_ms=500)
         assert "timed out" not in str(excinfo.value).lower()
