@@ -43,6 +43,17 @@ jobs:
         if: runner.os == 'Windows'
         uses: microsoft/setup-msbuild@v1.3.1
 
+      # Other tools on PATH (e.g. the JDK) can ship an older msvcp140.dll.
+      - name: Prefer the Visual C++ redistributable for wheel repair
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $runtime = & $vswhere -products '*' -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\msvcp140.dll' |
+            Get-Item | Sort-Object { $_.VersionInfo.FileVersionRaw } -Descending | Select-Object -First 1
+          if (!$runtime) { throw 'Cannot find the x64 Visual C++ redistributable' }
+          $runtime.DirectoryName >> $env:GITHUB_PATH
+
       - name: Build wheels
         uses: pypa/cibuildwheel@v4.4.0
         env:
