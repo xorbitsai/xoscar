@@ -41,6 +41,15 @@ Optional third-party extensions may re-enable the GIL; check
 .. versionchanged:: 0.10.0
     This release raised the minimum Python version from 3.9 to 3.10.
 
+.. versionadded:: Unreleased
+    Support for standard GIL-enabled Python 3.15.
+
+.. versionadded:: Unreleased
+    Experimental support for free-threaded Python 3.15 (``3.15t``).
+
+.. versionchanged:: Unreleased
+    The minimum Python version increased from 3.10 to 3.11.
+
 
 Dependencies
 ------------
