@@ -34,4 +34,5 @@ dependencies:
 
   - pip:
     - uvloop>=0.21.0; sys_platform!="win32" and python_version<"3.14"
-    - uvloop>=0.22.1; sys_platform!="win32" and python_version>="3.14"
+    - uvloop>=0.22.1; sys_platform!="win32" and python_version=="3.14"
+    - uvloop>=0.23.0; sys_platform!="win32" and python_version>="3.15"

@@ -554,11 +554,7 @@ def test_cancel_during_failed_destroy_keeps_retryable_state():
         task.cancel()
         with pytest.raises(asyncio.CancelledError) as ei:
             await task
-        # On Python 3.11+ the cancellation cause survives Task.cancel();
-        # older asyncio versions may drop __cause__ when propagating a
-        # CancelledError from a task that was explicitly cancelled.
-        if hasattr(ei.value, "add_note"):
-            assert isinstance(ei.value.__cause__, TimeoutError)
+        assert isinstance(ei.value.__cause__, TimeoutError)
         # Failed/retryable close: keep session references and mapping for retry.
         assert session.closed is False
         assert actor._session is session

@@ -13,13 +13,15 @@ Xoscar can be installed via pip from `PyPI <https://pypi.org/project/xoscar>`__.
 Python version support
 ----------------------
 
-Officially Python 3.10, 3.11, 3.12, 3.13 and 3.14.
+Xoscar supports CPython 3.11 through 3.15. If you still use Python 3.10,
+pip will select an older compatible release.
 
-Python 3.9 is no longer supported. Python 3.14 supports both the standard
-GIL-enabled build and, experimentally, the free-threaded build (``3.14t``).
-Free-threaded source builds require Cython 3.2 or newer and CMake 3.30 or newer.
-Install with the free-threaded interpreter to select the matching ``cp314t``
-wheel; regular ``cp314`` extension wheels are not ABI-compatible.
+Free-threaded Python 3.14 and 3.15 support is experimental. Run
+``python -m pip install xoscar`` with the free-threaded interpreter to select
+the corresponding ``cp314t`` or ``cp315t`` wheel. On Python 3.15t, pip may need
+a C compiler and Python development headers to build psutil from source.
+Building Xoscar from source requires CMake 3.30 or newer on both versions,
+plus Cython 3.2 or newer on 3.14 and Cython 3.3 or newer on 3.15.
 
 Actor and asyncio objects remain confined to their owning event loop. This
 does not make sharing mutable actors, serialization inputs, or collective
@@ -37,7 +39,16 @@ Optional third-party extensions may re-enable the GIL; check
     Experimental support for free-threaded Python 3.14 (``3.14t``).
 
 .. versionchanged:: 0.10.0
-    Python 3.9 is no longer supported; Python 3.10 is the minimum version.
+    This release raised the minimum Python version from 3.9 to 3.10.
+
+.. versionadded:: Unreleased
+    Support for standard GIL-enabled Python 3.15.
+
+.. versionadded:: Unreleased
+    Experimental support for free-threaded Python 3.15 (``3.15t``).
+
+.. versionchanged:: Unreleased
+    The minimum Python version increased from 3.10 to 3.11.
 
 
 Dependencies
@@ -55,10 +66,16 @@ psutil                                                           5.9.0
 uvloop (for systems other than win32)                            0.21.0
 ================================================================ ==========================
 
+On Python 3.15, Xoscar requires NumPy 2.5.2 or newer, pandas 3.0.6 or newer,
+and SciPy 1.18.1 or newer. The optional ``ray`` and ``nixl`` extras currently
+require an older Python version because their upstream packages do not
+provide Python 3.15 wheels.
+
 Event loop selection
 --------------------
 
-Python 3.14 requires uvloop 0.22.1 or newer on non-Windows platforms.
+On non-Windows platforms, Python 3.14 requires uvloop 0.22.1 or newer and
+Python 3.15 requires uvloop 0.23.0 or newer.
 
 Actor pool subprocesses use uvloop when it is installed by default. Set
 ``XOSCAR_USE_UVLOOP=0`` (or ``false``) to use asyncio's default event loop,

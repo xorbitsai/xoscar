@@ -347,7 +347,7 @@ async def _await_dispatch_step(
     operation: Any, deadline: float, action: str, *, lock: Optional[asyncio.Lock] = None
 ) -> Any:
     """Bound a lookup or lock acquisition without losing caller cancellation."""
-    # On Python 3.10 wait_for can return the child's result instead of
+    # On Python 3.11 wait_for can return the child's result instead of
     # propagating cancellation when both become ready in one loop turn.
     task = asyncio.ensure_future(operation)
     try:
