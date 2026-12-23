@@ -7,6 +7,7 @@ import xoscar as mo
 import platform
 import sys
 import sysconfig
+from pathlib import Path
 
 
 class MyActor(mo.Actor):
@@ -72,3 +73,9 @@ def test_pygloo():
         import xoscar.collective.xoscar_pygloo as xp
 
         print(type(xp.ReduceOp.SUM))
+        if is_windows:
+            # CI runners have the debug CRT installed, so even a debug build
+            # of libuv can pass the import above and then fail on user machines.
+            libuv = Path(xp.__file__).with_name("uv.dll").read_bytes().lower()
+            assert b"ucrtbased.dll" not in libuv
+            assert b"vcruntime140d.dll" not in libuv

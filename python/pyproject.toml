@@ -56,6 +56,10 @@ build = ["cp311-*", "cp312-*", "cp313-*", "cp314-*", "cp314t-*", "cp315-*", "cp3
 skip = "pp* *musllinux* *i686 *-win32"
 manylinux-x86_64-image = "manylinux_2_28"
 
+[tool.cibuildwheel.windows]
+# uv.dll is already bundled next to xoscar_pygloo.pyd. Still repair its dependencies.
+repair-wheel-command = "delvewheel repair --ignore-existing -w {dest_dir} -v {wheel}"
+
 # Keep the glibc 2.17 baseline for CPython 3.11 on Linux x86_64.
 # Newer Python versions need manylinux_2_28 wheels for NumPy and pandas
 # during both build and testing.

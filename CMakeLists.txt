@@ -39,13 +39,14 @@ if(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
   if(NOT EXISTS ${libuv_dir})
     set(libuv_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv")
     set(libuv_binary "${libuv_source}/build")
+    # Visual Studio defaults to Debug, which would make uv.dll require the debug CRT.
     execute_process(
       COMMAND
         "${CMAKE_COMMAND}" -S "${libuv_source}" -B "${libuv_binary}"
         "-DCMAKE_INSTALL_PREFIX=${libuv_dir}" -DCMAKE_POLICY_VERSION_MINIMUM=3.10
-        COMMAND_ERROR_IS_FATAL ANY)
-    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${libuv_binary}" --target INSTALL
-                            COMMAND_ERROR_IS_FATAL ANY)
+        -DCMAKE_BUILD_TYPE=Release COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${libuv_binary}" --config Release --target
+                            INSTALL COMMAND_ERROR_IS_FATAL ANY)
     message(STATUS "Done creating libuv_dir = ${libuv_dir}")
   endif()
   set(libuv_ROOT ${CMAKE_SOURCE_DIR}/third_party/libuv/build/uvlib)
