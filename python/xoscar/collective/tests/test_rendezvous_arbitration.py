@@ -76,8 +76,11 @@ def test_member_clock_skew_does_not_split_construction(monkeypatch):
             env.session.close(timeout=1.0)
 
 
-def _pause_commit_until_member_aborts(ranks):
+def _make_paused_commit_cluster():
     """Release the coordinator only after the member's abort took effect."""
+    # The coordinator's deadline also covers the handshake. With only 200 ms
+    # it could abort before reaching the commit hook on a busy CI worker.
+    ranks, store = make_cluster(2, timeout=1.0)
     abort_applied = threading.Event()
     coordinator = ranks[0].session.store
     member = ranks[1].session.store
@@ -97,24 +100,36 @@ def _pause_commit_until_member_aborts(ranks):
 
     coordinator.compare_set = delayed_commit
     member.compare_set = observe_abort
-    return abort_applied
+    return ranks, store, abort_applied
+
+
+def _run_paused_commit(ranks, abort_applied):
+    # Keep thread startup outside both ranks' rendezvous deadlines.
+    ready = threading.Barrier(2, timeout=5.0)
+
+    def create(env):
+        ready.wait()
+        return env.session.create_default_group()
+
+    results = _run_capture(
+        [lambda: create(ranks[0]), lambda: create(ranks[1])], timeout=15.0
+    )
+    assert abort_applied.is_set(), results
+    assert any(
+        b'"decision":"commit"' in desired
+        for _, _, desired in ranks[0].session.store.compare_set_calls
+    ), results
+    return results
 
 
 def test_coordinator_pause_before_commit_aborts_for_everyone():
     """A member aborts after timeout + grace while the coordinator is paused.
     The delayed commit must lose and neither rank may start a constructor."""
-    ranks, store = make_cluster(2, timeout=0.2)
-    abort_applied = _pause_commit_until_member_aborts(ranks)
-
-    def create(env):
-        return env.session.create_default_group()
+    ranks, store, abort_applied = _make_paused_commit_cluster()
 
     t0 = time.monotonic()
-    results = _run_capture(
-        [lambda: create(ranks[0]), lambda: create(ranks[1])], timeout=15.0
-    )
+    results = _run_paused_commit(ranks, abort_applied)
     elapsed = time.monotonic() - t0
-    assert abort_applied.is_set(), results
     assert all(r[0] == "err" for r in results), results
     assert all("StoreTimeoutError" in r[1] for r in results), results
     assert elapsed < 3.0, elapsed
@@ -654,8 +669,7 @@ def test_transient_giveup_abort_failure_retry_wins_and_all_abort():
     """Member give-up abort fails once before applying, then retries
     inside the resolution grace and wins before a delayed commit; everyone
     aborts (no constructor, no control failure)."""
-    ranks, _ = make_cluster(2, timeout=0.2)
-    abort_applied = _pause_commit_until_member_aborts(ranks)
+    ranks, _, abort_applied = _make_paused_commit_cluster()
     member_store = ranks[1].session.store
     orig_abort = member_store.compare_set
     attempts = {"abort": 0}
@@ -668,15 +682,8 @@ def test_transient_giveup_abort_failure_retry_wins_and_all_abort():
         return orig_abort(key, expected, desired)
 
     member_store.compare_set = fail_first_abort
-    results = _run_capture(
-        [
-            lambda: ranks[0].session.create_default_group(),
-            lambda: ranks[1].session.create_default_group(),
-        ],
-        timeout=15.0,
-    )
-    assert attempts["abort"] >= 2, attempts
-    assert abort_applied.is_set(), results
+    results = _run_paused_commit(ranks, abort_applied)
+    assert attempts["abort"] >= 2, (attempts, results)
     assert all(r[0] == "err" for r in results), results
     assert all("StoreTimeoutError" in r[1] for r in results), results
     for env in ranks:
@@ -803,8 +810,7 @@ def test_lost_giveup_abort_rpc_with_delayed_commit_all_members_enter():
 
 
 def test_lost_giveup_abort_response_after_apply_all_abort_without_control_failure():
-    ranks, _ = make_cluster(2, timeout=0.2)
-    abort_applied = _pause_commit_until_member_aborts(ranks)
+    ranks, _, abort_applied = _make_paused_commit_cluster()
     member_store = ranks[1].session.store
     orig_abort = member_store.compare_set
 
@@ -815,14 +821,7 @@ def test_lost_giveup_abort_response_after_apply_all_abort_without_control_failur
         return orig_abort(key, expected, desired)
 
     member_store.compare_set = lost_abort_response
-    results = _run_capture(
-        [
-            lambda: ranks[0].session.create_default_group(),
-            lambda: ranks[1].session.create_default_group(),
-        ],
-        timeout=15.0,
-    )
-    assert abort_applied.is_set(), results
+    results = _run_paused_commit(ranks, abort_applied)
     assert all(r[0] == "err" for r in results), results
     assert all("StoreTimeoutError" in r[1] for r in results), results
     for env in ranks:
