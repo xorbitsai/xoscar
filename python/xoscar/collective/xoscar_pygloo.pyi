@@ -704,3 +704,50 @@ class transport:
         def getInterfaceSpeed(self) -> int: ...
         def hasGPUDirect(self) -> bool: ...
         def createContext(self, rank: int, size: int): ...
+
+class _SmallTcpV3:
+    """Private Linux TCP mesh. Copies take bytes, reductions take elements.
+
+    With eager=True each call makes a bounded nonblocking step. Keep the
+    input and output alive and unmodified until completion (-1). A nonnegative
+    result is a borrowed fd to monitor for readability. Yield on -3, and
+    transfer to a worker on -2. Only the worker or a synchronous caller may
+    use eager=False, which waits for completion.
+    """
+
+    def __init__(
+        self,
+        rank: int,
+        size: int,
+        store: rendezvous.Store,
+        device: transport.Device,
+        timeout: datetime.timedelta,
+        /,
+    ) -> None: ...
+    def close(self) -> None: ...
+    def resume(self, eager: bool, /) -> int: ...
+    def broadcast(
+        self, src: int, dst: int, nbytes: int, root: int, eager: bool, /
+    ) -> int: ...
+    def alltoall(self, src: int, dst: int, nbytes: int, eager: bool, /) -> int: ...
+    def allreduce(
+        self,
+        src: int,
+        dst: int,
+        count: int,
+        dtype: GlooDataType_t,
+        op: ReduceOp,
+        eager: bool,
+        /,
+    ) -> int: ...
+    def reduce_scatter(
+        self,
+        src: int,
+        dst: int,
+        count: int,
+        dtype: GlooDataType_t,
+        op: ReduceOp,
+        workspace: Optional[Workspace],
+        eager: bool,
+        /,
+    ) -> int: ...

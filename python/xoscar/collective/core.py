@@ -102,7 +102,7 @@ from .common import (
     AllReduceAlgorithm,
     CollectiveReduceOp,
 )
-from .process_group import ProcessGroup
+from .process_group import ProcessGroup, ProcessGroupGloo
 from .session import (
     MIN_TIMEOUT_SECONDS,
     CollectiveSession,
@@ -969,10 +969,19 @@ class RankActor(Actor):
     ) -> Any:
         """Run one Gloo collective on the group's ordered executor (T11).
 
-        The worker preserves FIFO order and keeps the event loop responsive.
-        run_async defers cancellation until a running call releases its buffers.
+        An idle group can advance a small TCP exchange without blocking.
+        Both paths defer cancellation until the running call releases its buffers.
         Lightweight fake groups in unit tests have no worker.
         """
+        if type(pg) is ProcessGroupGloo:
+            result = pg._try_tcp(method_name, args, kwargs)
+            if result is not NotImplemented:
+                if result is None:
+                    # A run of immediately ready sockets must still yield to
+                    # other actors, even if the peer is consistently ahead.
+                    await asyncio.sleep(0)
+                    return None
+                return await pg._await_submission(result)
         method = getattr(pg, method_name)
         run_async = getattr(pg, "run_async", None)
         if callable(run_async):
@@ -1214,6 +1223,9 @@ async def init_process_group(
             overrides for the rendezvous host store. For Gloo, set
             ``gloo_workspace_max_retain_bytes`` to tune scratch retention
             per rank for this group (default 64 MiB, 0 disables reuse).
+            Linux TCP groups of two or four ranks use an extra connection
+            per peer for small messages when every member supports it.
+            Set ``gloo_small_tcp=False`` to disable it for this group.
         timeout (float, optional): Timeout in seconds for store waits / teardown.
             Precedence: this argument > ``pg_options.timeout`` >
             ``COLLECTIVE_TIMEOUT`` env > 300 s.
@@ -1331,7 +1343,9 @@ async def new_group(
         pg_options (ProcessGroup.Options, optional): process group options,
             e.g. ``timeout`` for the subgroup's NCCL unique-ID wait or
             ``gloo_workspace_max_retain_bytes`` for this subgroup's scratch
-            storage. Existing groups retain their original settings.
+            storage. Set ``gloo_small_tcp=False`` to avoid extra small-message
+            connections for this subgroup. Existing groups retain their
+            original settings.
 
     Returns:
         The group handle for members, or ``None`` for non-members.

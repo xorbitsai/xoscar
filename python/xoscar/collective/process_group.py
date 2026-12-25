@@ -26,6 +26,8 @@ import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 from . import xoscar_pygloo as xp
 from .backend.nccl_backend import (
     NCCLCommunicatorAdapter,
@@ -95,6 +97,9 @@ _XP_REDUCE_SCATTER_WORKSPACE = "workspace" in (
 _XP_REDUCE_SCATTER_INPLACE = "inplace" in (
     getattr(_XP_REDUCE_SCATTER, "__doc__", "") or ""
 )
+_SMALL_TCP_BYTES = 1 << 20
+# Broadcast can also progress larger payloads in bounded native slices.
+_TCP_LOOP_BYTES = 64 << 10
 _WORKSPACE_STATS_KEYS = (
     "allocs",
     "reuses",
@@ -190,12 +195,24 @@ class ProcessGroup(ABC):
         rank for reduce and non-inplace reduce_scatter. None uses the native
         default (64 MiB), zero disables retention. Larger operations still
         run but release oversized buffers on completion.
+
+        ``gloo_small_tcp`` enables an extra TCP connection per peer on
+        Linux for groups of two or four ranks. Set False on any member
+        to keep the standard Gloo transport for the entire group. Untagged
+        broadcasts up to 1 MiB can progress incrementally on the loop.
+        All-to-all and two-rank ring/equal-split reductions can also do
+        so for contiguous NumPy inputs up to 64 KiB. A worker takes over
+        if a socket stalls. For four ranks, broadcasts from 16 through
+        64 KiB send one payload per distinct remote IP. The lowest rank
+        on each remote IP forwards it locally. Recreate the group after
+        a transport failure.
         """
 
         master_ip: Optional[str] = None
         master_port: Optional[int] = None
         timeout: Optional[float] = None
         gloo_workspace_max_retain_bytes: Optional[int] = None
+        gloo_small_tcp: bool = True
 
     def __init__(
         self,
@@ -461,6 +478,9 @@ def _gloo_op(method: Any) -> Any:
     @functools.wraps(method)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         with self._op_lock:
+            executor = getattr(self, "_executor", None)
+            if executor is not None and getattr(self, "_small_tcp", None) is not None:
+                executor.drain_io()
             return method(self, *args, **kwargs)
 
     return wrapper
@@ -493,6 +513,10 @@ class ProcessGroupGloo(ProcessGroup):
         self._session = session
         self._context = None
         self._local_ip = ip
+        self._small_tcp: Any = None
+        use_small_tcp = getattr(pg_options, "gloo_small_tcp", True)
+        if not isinstance(use_small_tcp, bool):
+            raise TypeError("gloo_small_tcp must be a bool")
         # T11: ordered off-loop executor, created lazily on the first async submit.
         self._executor: Optional[SerialExecutor] = None
         self._executor_lock = threading.Lock()
@@ -581,7 +605,32 @@ class ProcessGroupGloo(ProcessGroup):
                 except Exception:  # pragma: no cover - defensive for old bindings
                     logger.debug("could not set Gloo context timeout", exc_info=True)
             dev = session.get_device()
+            small_tcp = getattr(xp, "_SmallTcpV3", None)
+            keys = []
+            if small_tcp is not None and self._world_size in (2, 4) and use_small_tcp:
+                # Announce before publishing the regular mesh addresses. Once
+                # connected, every rank can make the same decision even when
+                # an older peer lacks the low-latency protocol.
+                keys = [f"{prefix}/small-v3/{i}" for i in range(self._world_size)]
+                store_set_bytes(
+                    session.store, keys[self._rank], b"1", timeout=group_timeout
+                )
             _connect_full_mesh(context, prefix_store, dev)
+            if (
+                small_tcp is not None
+                and keys
+                and store_check(session.store, keys, timeout=group_timeout)
+            ):
+                self._small_tcp = small_tcp(
+                    self._rank,
+                    self._world_size,
+                    xp.rendezvous.PrefixStore(prefix + "/small-v3/data", session.store),
+                    dev,
+                    datetime.timedelta(seconds=self._timeout),
+                )
+                # No rank may transmit before all dedicated pairs have
+                # detached from their asynchronous device loops.
+                xp.barrier(context)
             if callable(set_timeout):
                 try:
                     set_timeout(datetime.timedelta(seconds=float(self._timeout)))
@@ -591,6 +640,7 @@ class ProcessGroupGloo(ProcessGroup):
                     )
             self._context = context
         except BaseException:
+            self._small_tcp = None
             self._context = None
             # Drop locals that hold the store (PrefixStore/Context): a caller
             # keeping the exception/traceback alive must not pin the TCPStore
@@ -678,6 +728,62 @@ class ProcessGroupGloo(ProcessGroup):
                 raise TypeError(f"submit expected a callable, got {type(fn).__name__}")
             return executor.submit(self._run_accepted, fn, *args, **kwargs)
 
+    def _try_tcp(self, name, args, kwargs):
+        """Start only built-in, bounded, nonblocking operations on the loop."""
+        small = getattr(self, "_small_tcp", None)
+        if (
+            small is None
+            or kwargs.get("tag")
+            or name not in ("broadcast", "alltoall", "allreduce", "reduce_scatter")
+        ):
+            return NotImplemented
+        x, y = args[:2]
+        if type(y) is not np.ndarray or (x is not None and type(x) is not np.ndarray):
+            return NotImplemented
+        if name == "broadcast":
+            if type(args[2]) is not int or y.nbytes > _SMALL_TCP_BYTES:
+                return NotImplemented
+        elif (
+            x is None
+            or x.nbytes > _TCP_LOOP_BYTES
+            or (name != "alltoall" and self._world_size != 2)
+        ):
+            return NotImplemented
+        if name == "allreduce" and kwargs["algorithm"] == AllReduceAlgorithm.BCUBE:
+            return NotImplemented
+        if name == "reduce_scatter":
+            counts = args[2]
+            if (
+                type(counts) not in (tuple, list)
+                or len(counts) != 2
+                or type(counts[0]) is not int
+                or type(counts[1]) is not int
+                or counts[0] != counts[1]
+            ):
+                return NotImplemented
+        if type(kwargs.get("op", 0)) not in (int, CollectiveReduceOp):
+            return NotImplemented
+        if not self._op_lock.acquire(False):
+            return NotImplemented
+        try:
+            if not self._executor_lock.acquire(False):
+                return NotImplemented
+            try:
+                self._check_open(name)
+                if self._executor is None:
+                    self._executor = self._new_executor()
+                impl = getattr(self, "_" + name)
+                return self._executor.try_io(
+                    lambda: impl(*args, **kwargs, eager=True),
+                    small.resume,
+                    args,
+                    retry_reads=name == "broadcast" and y.nbytes <= _TCP_LOOP_BYTES,
+                )
+            finally:
+                self._executor_lock.release()
+        finally:
+            self._op_lock.release()
+
     def _run_accepted(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         """Let already accepted work finish while the group is draining."""
         self._worker_local.accepted = True
@@ -705,7 +811,10 @@ class ProcessGroupGloo(ProcessGroup):
         immediately. Once started, the worker must release the buffers before
         this coroutine propagates cancellation.
         """
-        future = self.submit(fn, *args, **kwargs)
+        return await self._await_submission(self.submit(fn, *args, **kwargs))
+
+    async def _await_submission(self, future: asyncio.Future) -> Any:
+        """Never return mutable buffers while a worker or TCP step owns them."""
         try:
             return await future
         except asyncio.CancelledError:
@@ -818,6 +927,10 @@ class ProcessGroupGloo(ProcessGroup):
                 f"the context/workspace are left intact for retry"
             )
         try:
+            small = getattr(self, "_small_tcp", None)
+            if small is not None:
+                small.close()
+                self._small_tcp = None
             workspace = getattr(self, "_workspace", None)
             if workspace is not None and hasattr(workspace, "clear"):
                 try:
@@ -910,6 +1023,9 @@ class ProcessGroupGloo(ProcessGroup):
         algorithm: AllReduceAlgorithm = AllReduceAlgorithm.RING,
         tag: Optional[int] = 0,
     ):
+        return self._allreduce(send_data, recv_data, op, algorithm, tag, eager=False)
+
+    def _allreduce(self, send_data, recv_data, op, algorithm, tag, *, eager):
         self._check_open("allreduce")
         send_buf, recv_buf, reduce_op, algorithm = validate_allreduce(
             send_data,
@@ -922,8 +1038,26 @@ class ProcessGroupGloo(ProcessGroup):
         )
         validated_tag: int = validate_tag(tag, op="allreduce", backend="gloo")
         if is_noop(send_buf, recv_buf):
-            return
+            return -1 if eager else None
         gloo_type = TypeMappingGloo[send_buf.dtype.type]
+        small = getattr(self, "_small_tcp", None)
+        if (
+            small is not None
+            and not validated_tag
+            and algorithm != AllReduceAlgorithm.BCUBE
+            and send_buf.nbytes <= _SMALL_TCP_BYTES
+        ):
+            state = small.allreduce(
+                send_buf.ptr,
+                recv_buf.ptr,
+                send_buf.size,
+                gloo_type,
+                ReduceOpMappingGloo[reduce_op],
+                eager,
+            )
+            return state if eager else None
+        if eager:
+            return NotImplemented
         xp.allreduce(
             self._context,
             send_buf.ptr,
@@ -1028,6 +1162,11 @@ class ProcessGroupGloo(ProcessGroup):
         *,
         inplace: bool = False,
     ):  # pragma: no cover
+        return self._reduce_scatter(
+            send_data, recv_data, recv_elems, op, inplace, eager=False
+        )
+
+    def _reduce_scatter(self, send_data, recv_data, recv_elems, op, inplace, *, eager):
         self._check_open("reduce_scatter")
         send_buf, recv_buf, counts, reduce_op = validate_reduce_scatter(
             send_data,
@@ -1040,7 +1179,7 @@ class ProcessGroupGloo(ProcessGroup):
             inplace=inplace,
         )
         if is_noop(send_buf, recv_buf):
-            return
+            return -1 if eager else None
         if not sys.platform.startswith("linux"):
             raise NotImplementedError(
                 "reduce_scatter: Gloo reduce_scatter is only supported on Linux "
@@ -1049,9 +1188,9 @@ class ProcessGroupGloo(ProcessGroup):
                 "the documented local no-op"
             )
         gloo_type = TypeMappingGloo[send_buf.dtype.type]
-        # T08: ``inplace=False`` (default) never modifies send_data; the native
-        # algorithm runs on a copy leased from the group's Workspace (or a RAII
-        # temporary on older bindings) and copies only this rank's slice out.
+        # Non-inplace operations preserve send_data. The two-rank TCP path
+        # receives the peer slice directly into the output, while the general
+        # algorithm works on a private copy.
         # ``inplace=True`` (validated above: recv is this rank's contiguous
         # slice of send) runs directly on send_data without a full-size copy.
         if inplace and not _XP_REDUCE_SCATTER_INPLACE:
@@ -1062,13 +1201,31 @@ class ProcessGroupGloo(ProcessGroup):
         rs_kwargs: Dict[str, Any] = {}
         workspace = (
             self._get_workspace()
-            if _XP_REDUCE_SCATTER_WORKSPACE and not inplace
+            if not eager and _XP_REDUCE_SCATTER_WORKSPACE and not inplace
             else None
         )
+        small = getattr(self, "_small_tcp", None)
+        if (
+            small is not None
+            and send_buf.nbytes <= _SMALL_TCP_BYTES
+            and len(set(counts)) == 1
+        ):
+            state = small.reduce_scatter(
+                send_buf.ptr,
+                recv_buf.ptr,
+                send_buf.size,
+                gloo_type,
+                ReduceOpMappingGloo[reduce_op],
+                workspace,
+                eager,
+            )
+            return state if eager else None
         if workspace is not None:
             rs_kwargs["workspace"] = workspace
         if _XP_REDUCE_SCATTER_INPLACE:
             rs_kwargs["inplace"] = bool(inplace)
+        if eager:
+            return NotImplemented
         xp.reduce_scatter(
             self._context,
             send_buf.ptr,
@@ -1082,6 +1239,9 @@ class ProcessGroupGloo(ProcessGroup):
 
     @_gloo_op
     def alltoall(self, send_data: Any, recv_data: Any, tag: Optional[int] = 0):
+        return self._alltoall(send_data, recv_data, tag, eager=False)
+
+    def _alltoall(self, send_data, recv_data, tag, *, eager):
         self._check_open("alltoall")
         send_buf, recv_buf = validate_alltoall(
             send_data,
@@ -1092,8 +1252,14 @@ class ProcessGroupGloo(ProcessGroup):
         )
         tag = validate_tag(tag, op="alltoall", backend="gloo")
         if is_noop(send_buf, recv_buf):
-            return
+            return -1 if eager else None
+        small = getattr(self, "_small_tcp", None)
+        if small is not None and not tag and send_buf.nbytes <= _SMALL_TCP_BYTES:
+            state = small.alltoall(send_buf.ptr, recv_buf.ptr, send_buf.nbytes, eager)
+            return state if eager else None
         gloo_type = TypeMappingGloo[send_buf.dtype.type]
+        if eager:
+            return NotImplemented
         xp.all_to_all(
             self._context, send_buf.ptr, recv_buf.ptr, send_buf.size, gloo_type, tag
         )
@@ -1106,6 +1272,9 @@ class ProcessGroupGloo(ProcessGroup):
         root: Optional[int] = 0,
         tag: Optional[int] = 0,
     ):
+        return self._broadcast(send_data, recv_data, root, tag, eager=False)
+
+    def _broadcast(self, send_data, recv_data, root, tag, *, eager):
         self._check_open("broadcast")
         send_buf, recv_buf, root = validate_broadcast(
             send_data,
@@ -1117,9 +1286,15 @@ class ProcessGroupGloo(ProcessGroup):
         )
         tag = validate_tag(tag, op="broadcast", backend="gloo")
         if is_noop(send_buf, recv_buf):
-            return
+            return -1 if eager else None
         gloo_type = TypeMappingGloo[recv_buf.dtype.type]
         sendptr = send_buf.ptr if send_buf is not None else recv_buf.ptr
+        small = getattr(self, "_small_tcp", None)
+        if small is not None and not tag and recv_buf.nbytes <= _SMALL_TCP_BYTES:
+            state = small.broadcast(sendptr, recv_buf.ptr, recv_buf.nbytes, root, eager)
+            return state if eager else None
+        if eager:
+            return NotImplemented
         xp.broadcast(
             self._context,
             sendptr,
