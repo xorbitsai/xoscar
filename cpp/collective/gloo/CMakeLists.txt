@@ -29,6 +29,7 @@ add_library(
   src/rendezvous.cc
   src/scatter.cc
   src/send.cc
+  src/small_tcp.cc
   src/transport.cc
   src/workspace.cc
   src/all_to_all.cc)

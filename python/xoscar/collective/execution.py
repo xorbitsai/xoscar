@@ -14,10 +14,11 @@
 
 """Serial off-loop execution for blocking collective calls (T11).
 
-The Gloo collective bindings block the calling OS thread until the transfer
-completes.  Running them directly inside an async method stalls the whole
-event loop, so every other actor and every asyncio heartbeat in the process
-stops making progress for the duration of the communication.
+Blocking collectives run on the ordered worker. The private Linux TCP
+transport may also start one bounded MSG_DONTWAIT step on an idle loop.
+Such a transfer reserves the same FIFO slot until completion. The worker
+takes over on backpressure, cancellation, another submission or close; no
+blocking socket operation or poll runs on the event loop.
 
 :class:`SerialExecutor` owns one dedicated worker thread and a FIFO queue.
 Callers submit plain callables from the event loop, get an ``asyncio.Future``
@@ -179,6 +180,8 @@ class _WorkItem:
 
     __slots__ = (
         "executor",
+        "reader",
+        "timer",
         "port",
         "fn",
         "args",
@@ -203,6 +206,8 @@ class _WorkItem:
         loop,
     ):
         self.executor = executor
+        self.reader: Any = None
+        self.timer: Any = None
         self.port = _CompletionPort.for_loop(loop)
         self.fn: Optional[Callable[..., Any]] = fn
         self.args = args
@@ -218,7 +223,22 @@ class _WorkItem:
         self.result: Any = None
         self.exception: Optional[BaseException] = None
 
+    def clear_watch(self):
+        reader, self.reader = self.reader, None
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        if reader is not None:
+            try:
+                if not self.loop.is_closed():
+                    self.loop.remove_reader(reader.fileno())
+            except (NotImplementedError, RuntimeError, OSError):
+                logger.debug("selector no longer available", exc_info=True)
+            finally:
+                reader.close()
+
     def on_done(self, future: asyncio.Future) -> None:
+        self.clear_watch()
         if future.cancelled():
             self.executor._on_cancel(self)
 
@@ -237,6 +257,13 @@ class SerialExecutor:
         normal shutdown is still explicit through :meth:`close`.
     """
 
+    # A selector round trip can dominate a small, nearly ready broadcast.
+    # Limit the whole attempt, including validation and the first send.
+    _READ_RETRY_NS = 64_000
+    _READ_MISS_LIMIT = 4
+    # Limit probes on slow links, but try again promptly after an idle gap.
+    _READ_BACKOFF_NS = tuple(ms * 1_000_000 for ms in (5, 10, 20, 40, 80, 160))
+
     def __init__(self, name: str = "serial", *, daemon: bool = True):
         if not isinstance(name, str):
             raise TypeError(f"name must be a str, got {type(name).__name__}")
@@ -245,7 +272,11 @@ class SerialExecutor:
         self._name = name or "serial"
         self._thread_name = f"xoscar-serial-{self._name}"
         self._daemon = daemon
-        self._cond = threading.Condition(threading.Lock())
+        self._cond = threading.Condition(threading.RLock())
+        self._retry_after_ns = 0
+        self._read_misses = 0
+        self._io: Optional[_WorkItem] = None
+        self._watching = False
         self._queue: Deque[_WorkItem] = deque()
         # The single consumer needs only one wakeup per idle period. Keep
         # cancellable work in the deque, never in the wakeup channel.
@@ -403,16 +434,7 @@ class SerialExecutor:
                 raise RuntimeError(
                     f"SerialExecutor({self._name!r}) is closed; cannot submit new work"
                 )
-            # The worker clears _worker under this same lock on exit.
-            if self._worker is None:
-                worker = threading.Thread(
-                    target=self._worker_main,
-                    name=self._thread_name,
-                    daemon=self._daemon,
-                )
-                worker.start()
-                self._worker = worker
-                self._worker_exited = False
+            self._ensure_worker_locked()
             # Register before the worker can pick up the item.
             future.add_done_callback(item.on_done)
             self._queue.append(item)
@@ -431,6 +453,134 @@ class SerialExecutor:
     # ------------------------------------------------------------------
     # Worker
     # ------------------------------------------------------------------
+    def _ensure_worker_locked(self):
+        # The worker clears _worker under this same lock on exit.
+        if self._worker is None:
+            worker = threading.Thread(
+                target=self._worker_main,
+                name=self._thread_name,
+                daemon=self._daemon,
+            )
+            worker.start()
+            self._worker = worker
+            self._worker_exited = False
+
+    def try_io(self, start, resume, buffers, *, retry_reads=False):
+        """Run a bounded TCP step in an idle FIFO slot.
+
+        The caller holds the PG operation and submission locks. The condition
+        protects ownership of each subsequent step. While _watching is true
+        the event loop may advance the transfer. Waking the worker lets it
+        take ownership before consuming any queued item, even on close.
+        Only the worker calls resume(False), outside the condition.
+        """
+        loop = asyncio.get_running_loop()
+        with self._cond:
+            if self._pending or self._closed:
+                return NotImplemented
+            self._ensure_worker_locked()
+            future = loop.create_future()
+            item = _WorkItem(self, resume, buffers, {}, future, loop)
+            retry_until = 0
+            if retry_reads:
+                now = time.monotonic_ns()
+                if now >= self._retry_after_ns:
+                    retry_until = now + self._READ_RETRY_NS
+            self._submitted += 1
+            try:
+                fd = start()
+            except BaseException:
+                self._failed += 1
+                raise
+            if fd is NotImplemented:
+                self._submitted -= 1
+                return NotImplemented
+            if fd == -1:
+                self._completed += 1
+                return None
+            item.state = WorkState.RUNNING
+            self._pending = 1
+            self._current = self._io = item
+            self._watching = True
+            future.add_done_callback(item.on_done)
+            if fd >= 0 or fd == -3:
+                # Always yield before attempting another nonblocking read.
+                try:
+                    loop.call_soon(self._ready, item, retry_until)
+                except RuntimeError:
+                    self._wake_worker_locked()
+            else:
+                self._wake_worker_locked()
+            return future
+
+    def _watch(self, item, fd):
+        try:
+            if fd == -3:
+                # Native code consumed a quantum or finished a tree stage.
+                item.loop.call_soon(self._ready, item)
+                return
+            if fd < 0:
+                self._wake_worker_locked()
+                return
+            # The worker can finish and close this PG before the loop next
+            # runs. A duplicate protects a newly reused descriptor from
+            # stale remove_reader calls.
+            item.reader = os.fdopen(os.dup(fd), "rb", buffering=0)
+            item.loop.add_reader(item.reader.fileno(), self._ready, item)
+            # A slow peer must still time out if it never becomes readable.
+            # The worker uses the original absolute deadline.
+            item.timer = item.loop.call_later(0.002, self._handoff, item)
+        except Exception:
+            item.clear_watch()
+            self._wake_worker_locked()
+
+    def _handoff(self, item):
+        item.clear_watch()
+        with self._cond:
+            if self._io is item and self._watching:
+                self._wake_worker_locked()
+
+    def _ready(self, item, retry_until=0):
+        item.clear_watch()
+        with self._cond:
+            if self._io is not item or not self._watching:
+                return
+            try:
+                fd = item.fn(True)
+            except BaseException as exc:
+                self._finish_item(item, None, exc)
+            else:
+                if retry_until:
+                    if fd >= 0:
+                        now = time.monotonic_ns()
+                        if now < retry_until:
+                            # One step per turn. Never wait or spin on the actor.
+                            item.loop.call_soon(self._ready, item, retry_until)
+                            return
+                        # This is a deadline for probing, not a delay on I/O.
+                        # Ordinary selector completions do not restart the probe.
+                        self._read_misses += 1
+                        index = self._read_misses - self._READ_MISS_LIMIT
+                        if index >= 0:
+                            index = min(index, len(self._READ_BACKOFF_NS) - 1)
+                            self._retry_after_ns = now + self._READ_BACKOFF_NS[index]
+                    elif fd == -1:
+                        self._read_misses = 0
+                        self._retry_after_ns = 0
+                if fd != -1:
+                    self._watch(item, fd)
+                    return
+                self._finish_item(item, None, None)
+        self._deliver(item)
+
+    def drain_io(self):
+        """A synchronous PG method must not overtake a pending TCP frame."""
+        with self._cond:
+            if self._io is not None:
+                self._wake_worker_locked()
+                while self._io is not None:
+                    self._cond.wait()
+
     def _wake_worker_locked(self) -> None:
         if self._sleeping:
             self._sleeping = False
@@ -443,36 +593,46 @@ class SerialExecutor:
                 if wait:
                     self._wake.get()
                 with self._cond:
-                    if not self._queue:
-                        if self._closed:
-                            return
-                        # Publish the intent to sleep before unlocking. A
-                        # concurrent submit/close leaves a token even if it
-                        # wins the race with get(). Recheck after cancellation.
-                        self._sleeping = wait = True
-                        continue
-                    wait = False
-                    item = self._queue.popleft()
-                    if item.state is not WorkState.QUEUED:
-                        # Cancelled items are normally unlinked by the future
-                        # callback; this is only a defensive skip.
-                        continue
-                    if item.future is not None and item.future.cancelled():
-                        # The caller cancelled after submitting but before the
-                        # done-callback got a chance to unlink the item: never
-                        # invoke the callable.
-                        self._cancel_queued_locked(item)
-                        continue
-                    item.state = WorkState.RUNNING
-                    self._current = item
-                    fn = item.fn
-                    assert fn is not None
-                    args = item.args
-                    kwargs = item.kwargs
+                    if self._watching:
+                        self._watching = False
+                        wait = False
+                        assert self._io is not None
+                        item = self._io
+                        assert item.fn is not None
+                        fn, args, kwargs = item.fn, (False,), {}
+                    else:
+                        if not self._queue:
+                            if self._closed:
+                                return
+                            # Publish the intent to sleep before unlocking. A
+                            # concurrent submit/close leaves a token even if it
+                            # wins the race with get(). Recheck after cancellation.
+                            self._sleeping = wait = True
+                            continue
+                        wait = False
+                        item = self._queue.popleft()
+                        if item.state is not WorkState.QUEUED:
+                            # Cancelled items are normally unlinked by the future
+                            # callback; this is only a defensive skip.
+                            continue
+                        if item.future is not None and item.future.cancelled():
+                            # The caller cancelled after submitting but before the
+                            # done-callback got a chance to unlink the item: never
+                            # invoke the callable.
+                            self._cancel_queued_locked(item)
+                            continue
+                        item.state = WorkState.RUNNING
+                        self._current = item
+                        assert item.fn is not None
+                        fn = item.fn
+                        args = item.args
+                        kwargs = item.kwargs
                 result = None
                 exc = None
                 try:
                     result = fn(*args, **kwargs)
+                    if item is self._io:
+                        result = None
                 except BaseException as error:  # noqa: BLE001 - delivered to caller
                     exc = error
                 finally:
@@ -486,7 +646,8 @@ class SerialExecutor:
             orphaned = []
             with self._cond:
                 current = self._current
-                self._current = None
+                self._current = self._io = None
+                self._watching = False
                 self._worker_exited = True
                 self._sleeping = True
                 # Break the executor -> Thread -> bound-method -> executor
@@ -548,6 +709,10 @@ class SerialExecutor:
                     self._failed += 1
             self._pending -= 1
             self._current = None
+            if self._io is item:
+                self._io = None
+                self._watching = False
+                self._cond.notify_all()
             # Strong references to the callable and its arguments are only
             # needed while the native call is running.
             item.fn = None
@@ -581,6 +746,8 @@ class SerialExecutor:
                 self._cancel_queued_locked(item)
             elif item.state is WorkState.RUNNING:
                 item.cancel_requested = True
+                if self._io is item:
+                    self._wake_worker_locked()
                 if not item.cancel_accounted:
                     item.cancel_accounted = True
                     self._cancelled += 1
@@ -638,6 +805,8 @@ class SerialExecutor:
 
     @staticmethod
     def _drop_item_refs(item: _WorkItem) -> None:
+        if item.loop is not None and item.loop.is_closed():
+            item.clear_watch()
         item.result = None
         item.exception = None
         item.future = None
@@ -645,6 +814,7 @@ class SerialExecutor:
 
     def _deliver(self, item: _WorkItem) -> None:
         """Resolve the caller's future; runs on the future's event loop."""
+        item.clear_watch()
         future = item.future
         try:
             if item.cancel_waiter is not None:

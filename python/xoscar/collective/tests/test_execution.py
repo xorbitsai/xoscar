@@ -24,6 +24,7 @@ import asyncio
 import gc
 import importlib.util
 import os
+import socket
 import threading
 import time
 import uuid
@@ -184,6 +185,155 @@ def test_selector_completion_and_fallback(executor_factory, monkeypatch, failure
     for fd in descriptors:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="Linux TCP")
+async def test_tcp_progress_and_worker_handoff(executor_factory):
+    ex = _new_executor(executor_factory)
+    owner = threading.get_ident()
+    steps = []
+    left, right = socket.socketpair()
+    with left, right:
+
+        def resume(eager):
+            steps.append((eager, threading.get_ident() == owner))
+            return -1
+
+        # Retry once on the next turn without dispatching the worker.
+        assert await ex.try_io(left.fileno, resume, (left,)) is None
+        assert steps == [(True, True)]
+        # Write backpressure must transfer ownership to the ordered worker.
+        pending = ex.try_io(lambda: -2, resume, (left,))
+        assert await pending is None
+        assert steps[-1] == (False, False)
+        # A synchronous close cannot wait on an event-loop callback.
+        pending = ex.try_io(left.fileno, resume, (left,))
+        assert ex.close(timeout=5)
+        assert await pending is None
+        assert steps == [(True, True), (False, False), (False, False)]
+        assert ex.stats()["completed"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="Linux TCP")
+async def test_tcp_resume_error_then_synchronous_drain(executor_factory):
+    ex = _new_executor(executor_factory)
+
+    def fail(eager):
+        raise ConnectionError("peer closed")
+
+    with pytest.raises(ConnectionError, match="peer closed"):
+        await ex.try_io(lambda: -3, fail, ())
+    assert ex.pending_count == 0
+
+    # A direct synchronous PG call must be able to take the next FIFO slot
+    # without waiting for another event-loop turn.
+    steps = []
+    pending = ex.try_io(lambda: -3, steps.append, ())
+    ex.drain_io()
+    assert steps == [False]
+    assert await pending is None
+    assert ex.stats()["failed"] == ex.stats()["completed"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="Linux TCP")
+async def test_short_read_yields_and_backs_off(executor_factory, monkeypatch):
+    ex = _new_executor(executor_factory)
+    loop = asyncio.get_running_loop()
+    steps = []
+    left, right = socket.socketpair()
+    with left, right:
+
+        def resume(eager):
+            assert eager
+            steps.append("read")
+            if len(steps) == 1:
+                loop.call_soon(steps.append, "tick")
+                return left.fileno()
+            return -1
+
+        # Use a generous window so this tests scheduling, not host speed.
+        monkeypatch.setattr(ex, "_READ_RETRY_NS", 10**9)
+        await ex.try_io(left.fileno, resume, (), retry_reads=True)
+        assert steps == ["read", "tick", "read"]
+
+        def stalled(eager):
+            steps.append(eager)
+            return left.fileno() if eager else -1
+
+        # Advance only the probe clock. The selector and worker still use
+        # real time. A stalled peer must not hold up an unrelated loop task.
+        now = 1_000_000_000
+        monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+        monkeypatch.setattr(ex, "_READ_RETRY_NS", 0)
+        for _ in range(ex._READ_MISS_LIMIT - 1):
+            await ex.try_io(left.fileno, stalled, (), retry_reads=True)
+            assert ex._retry_after_ns == 0
+
+        for ms in (5, 10, 20, 40, 80, 160, 160):
+            # Probe exactly at expiry, then verify that the very next
+            # broadcast uses the selector even one nanosecond before expiry.
+            await ex.try_io(left.fileno, stalled, (), retry_reads=True)
+            now += ms * 1_000_000
+            assert ex._retry_after_ns == now
+            now -= 1
+            misses = ex._read_misses
+            await ex.try_io(left.fileno, stalled, (), retry_reads=True)
+            assert ex._read_misses == misses
+            assert steps[-4:] == [True, False, True, False]
+            now += 1
+
+        # A successful probe restores the short-read path and resets the
+        # miss streak. The next miss must not immediately suppress retries.
+        steps.clear()
+        monkeypatch.setattr(ex, "_READ_RETRY_NS", 10**9)
+        await ex.try_io(left.fileno, resume, (), retry_reads=True)
+        assert steps == ["read", "tick", "read"]
+        monkeypatch.setattr(ex, "_READ_RETRY_NS", 0)
+        await ex.try_io(left.fileno, stalled, (), retry_reads=True)
+        assert ex._retry_after_ns == 0
+        assert ex._read_misses == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="Linux TCP")
+async def test_cancel_readable_tcp_preserves_fifo_and_buffers(executor_factory):
+    ex = _new_executor(executor_factory)
+    order = []
+    released = threading.Event()
+
+    class Payload:
+        pass
+
+    value = Payload()
+    ref = weakref.ref(value)
+    left, right = socket.socketpair()
+    with left, right:
+
+        def resume(eager):
+            if eager:
+                return left.fileno()
+            assert released.wait(5)
+            assert ref() is not None
+            order.append("finished")
+            return -1
+
+        pending = ex.try_io(left.fileno, resume, (value,))
+        del value
+        await asyncio.sleep(0)
+        assert pending.cancel()
+        await asyncio.sleep(0)
+        assert ex.try_io(left.fileno, resume, ()) is NotImplemented
+        next_call = ex.submit(order.append, "next")
+        released.set()
+        await asyncio.wait_for(next_call, timeout=5)
+    assert order == ["finished", "next"]
+    assert ex.stats()["running_cancelled"] == 1
+    assert ex.close(timeout=5)
+    gc.collect()
+    assert ref() is None
 
 
 @pytest.mark.asyncio

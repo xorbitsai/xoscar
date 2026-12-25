@@ -24,6 +24,7 @@ import os
 import socket
 import time
 import traceback
+from functools import partial
 
 import numpy as np
 import pytest
@@ -31,12 +32,15 @@ import pytest
 from ... import Actor, create_actor_pool, get_pool_config
 from ...context import get_context
 from ...utils import is_linux
+from .. import xoscar_pygloo as xp
 from ..common import (
     RANK_ADDRESS_ENV_KEY,
     RENDEZVOUS_MASTER_IP_ENV_KEY,
     RENDEZVOUS_MASTER_PORT_ENV_KEY,
     AllReduceAlgorithm,
     CollectiveReduceOp,
+    ReduceOpMappingGloo,
+    TypeMappingGloo,
 )
 from ..core import allreduce, init_process_group
 
@@ -240,6 +244,272 @@ def _allreduce_worker(rank, world_size, port, queue):
 @pytest.mark.parametrize("world_size", [2, 3, 4])
 def test_gloo_allreduce_ring_bcube_unspecified(world_size):
     _run_workers(_allreduce_worker, world_size)
+
+
+def _small_tcp_body(rank, size, port):
+    pg = _make_pg(rank, size, port)
+    try:
+        small = pg._small_tcp
+        assert small is not None
+        rng = np.random.default_rng(rank)
+        # Crossing the loop/worker boundary must not change the wire format.
+        # Odd ranks use the synchronous PG, even ranks use the actor.
+        from ..core import RankActor
+
+        # The native loop budget is measured in bytes, not element counts.
+        # Reject unbounded work before starting any transfer on the mesh.
+        for dtype in SUPPORTED_DTYPES:
+            src = np.empty((65536 // np.dtype(dtype).itemsize) + size, dtype)
+            dst = np.empty_like(src)
+            args = (
+                src.ctypes.data,
+                dst.ctypes.data,
+                src.size,
+                TypeMappingGloo[dtype],
+                ReduceOpMappingGloo[CollectiveReduceOp.SUM],
+            )
+            error = "oversized eager" if size == 2 else "requires a worker"
+            with pytest.raises(ValueError, match=error):
+                small.allreduce(*args, True)
+            with pytest.raises(ValueError, match=error):
+                small.reduce_scatter(*args, None, True)
+
+        async def mixed_calls():
+            actor = RankActor(rank, size)
+            actor.name_to_pg["gloo"]["default"] = pg
+            if size == 2:
+                # Hold the sender at a separate Gloo barrier until the
+                # receiver has been cancelled twice during a real TCP read.
+                data = np.full(4, rank, np.int32)
+                if rank == 0:
+                    task = asyncio.create_task(actor.broadcast(None, data, root=1))
+                    await asyncio.sleep(0)
+                    for _ in range(2):
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        assert not task.done()
+                    await asyncio.to_thread(xp.barrier, pg._context)
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert np.all(data == 1)
+                else:
+                    await asyncio.to_thread(xp.barrier, pg._context)
+                    pg.broadcast(data, data, root=1)
+
+            # Exercise each native reduction type with a non-power-of-two
+            # slice and verify that the out-of-place path preserves its input.
+            for dtype in SUPPORTED_DTYPES:
+                send = np.arange(3 * size, dtype=dtype) + rank
+                original = send.copy()
+                recv = np.empty(3, dtype=dtype)
+                await actor.reduce_scatter(send, recv, [3] * size)
+                local = original.reshape(size, 3)[rank] - rank
+                np.testing.assert_array_equal(recv, local * size + sum(range(size)))
+                np.testing.assert_array_equal(send, original)
+                view = send.reshape(size, 3)[rank]
+                await actor.reduce_scatter(send, view, [3] * size, inplace=True)
+                np.testing.assert_array_equal(view, recv)
+
+            for n in (
+                1,
+                16384,
+                16385,
+                32768,
+                32769,
+                262141,
+                262142,
+                262143,
+                262144,
+                262145,
+                5,
+            ):
+                send = np.full(n, rank + 1, np.int32)
+                recv = np.empty_like(send)
+                root = n % size
+                if rank % 2:
+                    pg.broadcast(send, recv, root=root)
+                else:
+                    await actor.broadcast(send, recv, root=root)
+                assert np.all(recv == root + 1)
+
+        asyncio.run(mixed_calls())
+        # RING must retain Gloo's reduction order, even with partial/empty
+        # final chunks. A nonzero tag forces the regular mesh for comparison.
+        for count in (1, 2, 3, 7, 9, 19, 4099, 262144, 262145):
+            send = rng.normal(size=count).astype(np.float32)
+            expected = np.empty_like(send)
+            pg.allreduce(send, expected, tag=13)
+            actual = send.copy()
+            pg.allreduce(actual, actual)
+            np.testing.assert_array_equal(actual, expected)
+
+        for n in (1, 4, 65536, 65537, 17):
+            data = np.arange(n, dtype=np.uint8) + rank
+            out = np.empty_like(data)
+            for root in range(size):
+                pg.broadcast(data, out, root)
+                np.testing.assert_array_equal(out, np.arange(n, dtype=np.uint8) + root)
+
+        for op in (
+            CollectiveReduceOp.PRODUCT,
+            CollectiveReduceOp.MIN,
+            CollectiveReduceOp.MAX,
+            CollectiveReduceOp.BAND,
+            CollectiveReduceOp.BOR,
+            CollectiveReduceOp.BXOR,
+        ):
+            data = (np.arange(8 * size, dtype=np.int32) + rank) % 7
+            reference = np.empty_like(data)
+            pg.allreduce(data, reference, op=op, tag=27)
+            actual = np.empty_like(data)
+            pg.allreduce(data, actual, op=op)
+            np.testing.assert_array_equal(actual, reference)
+            pg.reduce_scatter(data, actual[:8], [8] * size, op=op)
+            np.testing.assert_array_equal(actual[:8], reference.reshape(size, 8)[rank])
+
+        for n in (1, 31, 262144 // size, 262144 // size + 1, 4):
+            data = np.arange(n * size, dtype=np.int32) + rank
+            original = data.copy()
+            out = np.empty_like(data)
+            pg.alltoall(data, out)
+            expected_chunk = np.arange(rank * n, (rank + 1) * n, dtype=np.int32)
+            for src, chunk in enumerate(out.reshape(size, n)):
+                np.testing.assert_array_equal(chunk, expected_chunk + src)
+
+            # In-place is a local storage choice, not a wire protocol choice.
+            inplace = bool(rank % 2)
+            dest = data[rank * n : (rank + 1) * n] if inplace else out[:n]
+            pg.reduce_scatter(data, dest, [n] * size, inplace=inplace)
+            np.testing.assert_array_equal(
+                dest, size * expected_chunk + sum(range(size))
+            )
+            if not inplace:
+                np.testing.assert_array_equal(data, original)
+    finally:
+        pg.close()
+    assert pg._small_tcp is None
+    with pytest.raises(RuntimeError, match="closed"):
+        small.alltoall(original.ctypes.data, out.ctypes.data, original.nbytes, False)
+
+
+def _forwarding_body(hosts, rank, size, port):
+    from ..core import RankActor
+    from ..process_group import ProcessGroupGloo
+
+    options = ProcessGroupGloo.Options()
+    options.master_ip = "127.0.0.1"
+    options.master_port = port
+    options.timeout = 12
+    pg = ProcessGroupGloo(f"127.0.0.{hosts[rank]}", rank, size, pg_options=options)
+    try:
+        assert pg._small_tcp is not None
+        asyncio.run(_exercise_forwarding(pg, RankActor(rank, size), rank, hosts))
+    finally:
+        pg.close()
+
+
+async def _exercise_forwarding(pg, actor, rank, hosts):
+    actor.name_to_pg["gloo"]["default"] = pg
+    if hosts == (2, 2, 2, 3):
+        # Hold both leaves until the root finishes. Direct fan-out would
+        # wait for their ready headers and time out. The relay must let the
+        # loop reach the independent barrier even with a pending transfer.
+        data = np.full(65536, rank, np.uint8)
+        if rank == 3:
+            await actor.broadcast(data, data, root=3)
+        elif rank == 0:
+            task = asyncio.create_task(actor.broadcast(None, data, root=3))
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        await asyncio.to_thread(xp.barrier, pg._context)
+        if rank == 0:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif rank != 3:
+            await actor.broadcast(None, data, root=3)
+        assert np.all(data == 3)
+
+    for count in (16, 4096, 16383, 16384, 32768, 65536, 65537):
+        for root in range(4):
+            source = np.arange(count, dtype=np.uint8) + rank
+            output = source if rank == root and root % 2 else np.empty_like(source)
+            if (rank + root) % 2:
+                pg.broadcast(source, output, root=root)
+            else:
+                await actor.broadcast(source, output, root=root)
+            expected = np.arange(count, dtype=np.uint8) + root
+            np.testing.assert_array_equal(output, expected)
+
+
+@pytest.mark.skipif(not hasattr(xp, "_SmallTcpV3"), reason="requires Linux TCP binding")
+@pytest.mark.parametrize("hosts", [(2, 2, 2, 3), (2, 3, 2, 3), (2, 3, 4, 2)])
+def test_broadcast_forwarding_by_peer_address(hosts):
+    # Distinct loopback IPs model advertised Gloo hosts, including
+    # interleaved ranks, two local children and a nonzero root.
+    worker = partial(_worker_entry, body=partial(_forwarding_body, hosts))
+    _run_workers(worker, 4, timeout=60)
+
+
+def _opt_out_body(rank, size, port):
+    from ..process_group import ProcessGroupGloo
+
+    # Even one opt-out must disable the fast path everywhere.
+    options = ProcessGroupGloo.Options()
+    options.master_ip = "127.0.0.1"
+    options.master_port = port
+    options.gloo_small_tcp = rank != 0
+    pg = ProcessGroupGloo("127.0.0.1", rank, size, pg_options=options)
+    try:
+        assert pg._small_tcp is None
+        value = np.array([rank], dtype=np.int32)
+        pg.allreduce(value, value)
+        assert value[0] == sum(range(size))
+    finally:
+        pg.close()
+
+
+def _small_tcp_worker(rank, world_size, port, queue):
+    _worker_entry(rank, world_size, port, queue, _small_tcp_body)
+
+
+def _mismatch_body(rank, size, port):
+    pg = _make_pg(rank, size, port)
+    try:
+        # Both ranks expect the other to be root. The frame headers
+        # must detect the conflicting source before accepting a payload.
+        data = np.ones(1, dtype=np.uint8)
+        with pytest.raises(RuntimeError):
+            pg.broadcast(None, data, root=1 - rank)
+        with pytest.raises(RuntimeError, match="closed or failed"):
+            pg.broadcast(None, data, root=0)
+    finally:
+        pg.close()
+
+
+def _mismatch_worker(rank, world_size, port, queue):
+    _worker_entry(rank, world_size, port, queue, _mismatch_body)
+
+
+@pytest.mark.skipif(not hasattr(xp, "_SmallTcpV3"), reason="requires Linux TCP binding")
+def test_small_tcp_mismatched_roots_fail_closed():
+    _run_workers(_mismatch_worker, 2, timeout=30)
+
+
+def _opt_out_worker(rank, world_size, port, queue):
+    _worker_entry(rank, world_size, port, queue, _opt_out_body)
+
+
+@pytest.mark.skipif(not hasattr(xp, "_SmallTcpV3"), reason="requires Linux TCP binding")
+def test_small_tcp_group_agreement():
+    _run_workers(_opt_out_worker, 2)
+
+
+@pytest.mark.skipif(not hasattr(xp, "_SmallTcpV3"), reason="requires Linux TCP binding")
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_small_tcp_mixed_protocols(world_size):
+    _run_workers(_small_tcp_worker, world_size)
 
 
 # ---------------------------------------------------------------------------

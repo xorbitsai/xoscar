@@ -24,6 +24,9 @@ limitations under the License. */
 #include <sstream>
 
 namespace xoscar {
+#if GLOO_HAVE_TRANSPORT_TCP && defined(__linux__)
+void bindSmallTcp(pybind11::module &m);
+#endif
 bool transport_tcp_available() { return GLOO_HAVE_TRANSPORT_TCP; }
 
 bool transport_uv_available() { return GLOO_HAVE_TRANSPORT_UV; }
@@ -333,4 +336,7 @@ PYBIND11_MODULE(xoscar_pygloo, m, pybind11::mod_gil_not_used()) {
 
     xoscar::transport::def_transport_module(m);
     xoscar::rendezvous::def_rendezvous_module(m);
+#if GLOO_HAVE_TRANSPORT_TCP && defined(__linux__)
+    xoscar::bindSmallTcp(m);
+#endif
 }
