@@ -14,7 +14,7 @@
 """Gloo collectives must not block the actor event loop.
 
 Real 2/3-rank Gloo actor pools.  Public collectives are issued from user actor
-methods; Gloo executes on the per-group ``SerialExecutor`` worker thread while
+methods; the ordered executor handles nonblocking TCP and worker calls while
 the event loop keeps serving an independent ``PingActor`` and asyncio
 heartbeats.  Also covers queued vs running cancellation, timeouts, FIFO after
 cancellation, error propagation, PG close during an in-flight call and full
@@ -89,7 +89,7 @@ class AsyncProbeWorker(Actor):
         return await ref.process_group("default")
 
     # -- heartbeat while a public collective is blocked ---------------
-    async def allreduce_heartbeat(self, n=4, heartbeat=0.01):
+    async def collective_heartbeat(self, n=4, heartbeat=0.01, root=None):
         send = np.full(n, self._rank + 1, dtype=np.int32)
         recv = np.zeros(n, dtype=np.int32)
         ticks = 0
@@ -109,7 +109,10 @@ class AsyncProbeWorker(Actor):
         task = asyncio.create_task(beat())
         t0 = time.perf_counter()
         try:
-            await allreduce_public(send, recv)
+            if root is None:
+                await allreduce_public(send, recv)
+            else:
+                await core_mod.broadcast(send, recv, root=root)
         finally:
             stop = True
             task.cancel()
@@ -124,11 +127,14 @@ class AsyncProbeWorker(Actor):
             "lags_ms": lags_ms,
         }
 
-    async def delayed_allreduce(self, delay, n=4):
+    async def delayed_collective(self, delay, n=4, root=None):
         send = np.full(n, self._rank + 1, dtype=np.int32)
         recv = np.zeros(n, dtype=np.int32)
         await asyncio.sleep(delay)
-        await allreduce_public(send, recv)
+        if root is None:
+            await allreduce_public(send, recv)
+        else:
+            await core_mod.broadcast(send, recv, root=root)
         return int(recv[0])
 
     # -- queued vs running cancellation through the public API --------
@@ -451,7 +457,10 @@ async def _make_workers(ctx, addrs, world, port):
 # Async collective tests
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_public_allreduce_offloads_gloo_and_keeps_loop_and_other_actors_responsive():
+@pytest.mark.parametrize(
+    "root", [None, 0, 1], ids=["allreduce", "broadcast-send", "broadcast-recv"]
+)
+async def test_public_collective_keeps_loop_and_other_actors_responsive(root):
     port = free_tcp_port()
     pool, addrs = await _setup_pool(2, port)
     async with pool:
@@ -462,8 +471,8 @@ async def test_public_allreduce_offloads_gloo_and_keeps_loop_and_other_actors_re
         ping = await ctx.create_actor(PingActor, address=addrs[0])
         assert await ping.ping() == "pong"  # warm the RPC path
 
-        hb_task = asyncio.create_task(w0.allreduce_heartbeat())
-        delay_task = asyncio.create_task(w1.delayed_allreduce(1.2))
+        hb_task = asyncio.create_task(w0.collective_heartbeat(root=root))
+        delay_task = asyncio.create_task(w1.delayed_collective(1.2, root=root))
         await asyncio.sleep(0.2)
 
         # While rank 0 is blocked in Gloo waiting for the delayed rank 1, an
@@ -479,7 +488,8 @@ async def test_public_allreduce_offloads_gloo_and_keeps_loop_and_other_actors_re
 
         hb = await asyncio.wait_for(hb_task, timeout=20.0)
         v1 = await asyncio.wait_for(delay_task, timeout=20.0)
-        assert hb["value"] == 3 and v1 == 3
+        expected = 3 if root is None else root + 1
+        assert hb["value"] == expected and v1 == expected
         assert hb["elapsed"] >= 0.5, hb["elapsed"]
         # ~1.2s / 10ms = ~120 ticks if the event loop stayed free; a blocked
         # loop would yield 0-1 ticks and a huge lag sample.
