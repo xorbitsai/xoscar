@@ -662,7 +662,10 @@ class ProcessGroupGloo(ProcessGroup):
     # -- T11: ordered off-loop executor ------------------------------------
     def _new_executor(self) -> SerialExecutor:
         suffix = format(id(self) & 0xFFFF, "04x")
-        return SerialExecutor(name=f"gloo-{self._group_name or 'default'}-{suffix}")
+        return SerialExecutor(
+            name=f"gloo-{self._group_name or 'default'}-{suffix}",
+            io_timeout=getattr(self, "_timeout", None),
+        )
 
     def _get_executor(self) -> SerialExecutor:
         with self._executor_lock:

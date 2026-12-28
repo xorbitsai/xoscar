@@ -191,6 +191,7 @@ def test_selector_completion_and_fallback(executor_factory, monkeypatch, failure
 @pytest.mark.skipif(not hasattr(os, "eventfd"), reason="Linux TCP")
 async def test_tcp_progress_and_worker_handoff(executor_factory):
     ex = _new_executor(executor_factory)
+    ex._io_grace = 1.0  # Test loop scheduling independently of worker timing.
     owner = threading.get_ident()
     steps = []
     left, right = socket.socketpair()
@@ -213,6 +214,37 @@ async def test_tcp_progress_and_worker_handoff(executor_factory):
         assert await pending is None
         assert steps == [(True, True), (False, False), (False, False)]
         assert ex.stats()["completed"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="Linux TCP")
+@pytest.mark.parametrize("readable", [False, True])
+async def test_tcp_takeover_without_loop_progress(executor_factory, readable):
+    ex = _new_executor(executor_factory)
+    finished = threading.Event()
+    steps = []
+    left, right = socket.socketpair()
+    with left, right:
+        status = left.fileno() if readable else -3
+
+        def resume(eager):
+            steps.append(eager)
+            if eager:
+                return status
+            assert ex.is_worker_thread()
+            finished.set()
+            return -1
+
+        pending = ex.try_io(lambda: status, resume, ())
+        if readable:
+            # Let the loop register its reader, then stop servicing it.
+            await asyncio.sleep(0)
+        # For -3, pause before the very first scheduled continuation.
+        assert finished.wait(5)
+        await asyncio.wait_for(pending, timeout=5)
+        assert steps.count(False) == 1
+        assert steps[-1] is False
+        assert ex.stats()["completed"] == 1
 
 
 @pytest.mark.asyncio

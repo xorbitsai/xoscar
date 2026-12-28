@@ -392,6 +392,53 @@ def _small_tcp_body(rank, size, port):
         small.alltoall(original.ctypes.data, out.ctypes.data, original.nbytes, False)
 
 
+def _paused_loop_body(rank, size, port):
+    from ..core import RankActor
+    from ..process_group import ProcessGroupGloo
+
+    options = ProcessGroupGloo.Options()
+    options.master_ip = "127.0.0.1"
+    options.master_port = port
+    options.timeout = 5
+    pg = ProcessGroupGloo("127.0.0.1", rank, size, pg_options=options)
+
+    async def run():
+        actor = RankActor(rank, size)
+        actor.name_to_pg["gloo"]["default"] = pg
+        data = np.full(1 << 20, rank, np.uint8)
+        # Warm up the sockets so the initial write can consume a full
+        # quantum instead of immediately handing off on backpressure.
+        await actor.broadcast(data, data, root=0)
+        data.fill(rank)
+        if rank == 0:
+            task = asyncio.create_task(actor.broadcast(data, data, root=0))
+            await asyncio.sleep(0)
+            assert not task.done()
+            # Deliberately pause this loop on the independent Gloo mesh
+            # until the peer has received the entire multi-step frame.
+            xp.barrier(pg._context)
+            await task
+        else:
+            await actor.broadcast(None, data, root=0)
+            assert np.all(data == 0)
+            xp.barrier(pg._context)
+
+        data.fill(rank + 1)
+        await actor.broadcast(data, data, root=0)
+        assert np.all(data == 1)
+
+    try:
+        assert pg._small_tcp is not None
+        asyncio.run(run())
+    finally:
+        pg.close()
+
+
+@pytest.mark.skipif(not hasattr(xp, "_SmallTcpV3"), reason="requires Linux TCP binding")
+def test_broadcast_progress_with_paused_root_loop():
+    _run_workers(partial(_worker_entry, body=_paused_loop_body), 2, timeout=30)
+
+
 def _forwarding_body(hosts, rank, size, port):
     from ..core import RankActor
     from ..process_group import ProcessGroupGloo

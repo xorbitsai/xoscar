@@ -17,8 +17,9 @@
 Blocking collectives run on the ordered worker. The private Linux TCP
 transport may also start one bounded MSG_DONTWAIT step on an idle loop.
 Such a transfer reserves the same FIFO slot until completion. The worker
-takes over on backpressure, cancellation, another submission or close; no
-blocking socket operation or poll runs on the event loop.
+takes over after a short grace period or immediately on backpressure,
+cancellation, another submission or close. Blocking socket operations and
+polling stay off the event loop.
 
 :class:`SerialExecutor` owns one dedicated worker thread and a FIFO queue.
 Callers submit plain callables from the event loop, get an ``asyncio.Future``
@@ -181,7 +182,6 @@ class _WorkItem:
     __slots__ = (
         "executor",
         "reader",
-        "timer",
         "port",
         "fn",
         "args",
@@ -207,7 +207,6 @@ class _WorkItem:
     ):
         self.executor = executor
         self.reader: Any = None
-        self.timer: Any = None
         self.port = _CompletionPort.for_loop(loop)
         self.fn: Optional[Callable[..., Any]] = fn
         self.args = args
@@ -225,9 +224,6 @@ class _WorkItem:
 
     def clear_watch(self):
         reader, self.reader = self.reader, None
-        if self.timer is not None:
-            self.timer.cancel()
-            self.timer = None
         if reader is not None:
             try:
                 if not self.loop.is_closed():
@@ -255,6 +251,8 @@ class SerialExecutor:
         Whether the worker thread is a daemon thread.  ``True`` (the default)
         guarantees the process can still exit if a native call hangs forever;
         normal shutdown is still explicit through :meth:`close`.
+    io_timeout:
+        Group timeout in seconds, used to bound the TCP takeover delay.
     """
 
     # A selector round trip can dominate a small, nearly ready broadcast.
@@ -264,7 +262,13 @@ class SerialExecutor:
     # Limit probes on slow links, but try again promptly after an idle gap.
     _READ_BACKOFF_NS = tuple(ms * 1_000_000 for ms in (5, 10, 20, 40, 80, 160))
 
-    def __init__(self, name: str = "serial", *, daemon: bool = True):
+    def __init__(
+        self,
+        name: str = "serial",
+        *,
+        daemon: bool = True,
+        io_timeout: Optional[float] = None,
+    ):
         if not isinstance(name, str):
             raise TypeError(f"name must be a str, got {type(name).__name__}")
         if not isinstance(daemon, bool):
@@ -277,6 +281,10 @@ class SerialExecutor:
         self._read_misses = 0
         self._io: Optional[_WorkItem] = None
         self._watching = False
+        # Coalesce fast exchanges without spending a short group timeout
+        # waiting for a stalled event loop.
+        self._io_grace = min(0.1, io_timeout / 4) if io_timeout else 0.1
+        self._takeover_at = 0.0
         self._queue: Deque[_WorkItem] = deque()
         # The single consumer needs only one wakeup per idle period. Keep
         # cancellable work in the deque, never in the wakeup channel.
@@ -504,7 +512,11 @@ class SerialExecutor:
             self._watching = True
             future.add_done_callback(item.on_done)
             if fd >= 0 or fd == -3:
-                # Always yield before attempting another nonblocking read.
+                # Arm the worker before yielding. The loop may stop before
+                # even the first callback, or between any two TCP steps.
+                self._takeover_at = time.monotonic() + self._io_grace
+                if self._sleeping:
+                    self._signal_worker_locked()
                 try:
                     loop.call_soon(self._ready, item, retry_until)
                 except RuntimeError:
@@ -527,18 +539,9 @@ class SerialExecutor:
             # stale remove_reader calls.
             item.reader = os.fdopen(os.dup(fd), "rb", buffering=0)
             item.loop.add_reader(item.reader.fileno(), self._ready, item)
-            # A slow peer must still time out if it never becomes readable.
-            # The worker uses the original absolute deadline.
-            item.timer = item.loop.call_later(0.002, self._handoff, item)
         except Exception:
             item.clear_watch()
             self._wake_worker_locked()
-
-    def _handoff(self, item):
-        item.clear_watch()
-        with self._cond:
-            if self._io is item and self._watching:
-                self._wake_worker_locked()
 
     def _ready(self, item, retry_until=0):
         item.clear_watch()
@@ -576,15 +579,20 @@ class SerialExecutor:
     def drain_io(self):
         """A synchronous PG method must not overtake a pending TCP frame."""
         with self._cond:
-            if self._io is not None:
+            while self._io is not None:
                 self._wake_worker_locked()
-                while self._io is not None:
-                    self._cond.wait()
+                self._cond.wait()
 
     def _wake_worker_locked(self) -> None:
+        if self._takeover_at:
+            self._takeover_at = 0.0
+            self._cond.notify_all()
         if self._sleeping:
-            self._sleeping = False
-            self._wake.put(None)
+            self._signal_worker_locked()
+
+    def _signal_worker_locked(self):
+        self._sleeping = False
+        self._wake.put(None)
 
     def _worker_main(self) -> None:
         try:
@@ -593,6 +601,15 @@ class SerialExecutor:
                 if wait:
                     self._wake.get()
                 with self._cond:
+                    # A new exchange may replace a completed one during
+                    # this wait. Always check the current deadline under
+                    # the same lock used by _ready to claim the next step.
+                    while self._takeover_at:
+                        remaining = self._takeover_at - time.monotonic()
+                        if remaining <= 0:
+                            self._takeover_at = 0.0
+                            break
+                        self._cond.wait(remaining)
                     if self._watching:
                         self._watching = False
                         wait = False
@@ -712,7 +729,10 @@ class SerialExecutor:
             if self._io is item:
                 self._io = None
                 self._watching = False
-                self._cond.notify_all()
+                # Only drain_io waits for completion. Let the worker sleep
+                # through successive fast exchanges until its next deadline.
+                if not self._takeover_at:
+                    self._cond.notify_all()
             # Strong references to the callable and its arguments are only
             # needed while the native call is running.
             item.fn = None
